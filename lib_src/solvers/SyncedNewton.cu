@@ -1145,6 +1145,7 @@ void SyncedNewtonSolver::AnalyzeHessianSparsity() {
 }
 
 void SyncedNewtonSolver::OneStepNewtonCuDSS() {
+  last_result_ = {};
   // CuDSS solve requires a pre-built sparse Hessian CSR pattern
   // (`d_csr_row_offsets_`, `d_csr_col_indices_`, and `h_nnz_`).
   // Lazily build the sparsity pattern on first use if needed.
@@ -1416,6 +1417,7 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
         typed_data, d_newton_solver_);
 
     for (int outer_iter = 0; outer_iter < h_max_outer_; ++outer_iter) {
+      last_result_.outer_iterations = outer_iter + 1;
       std::cout << "Outer iter " << outer_iter << std::endl;
 
       double norm_g0          = -1.0;
@@ -1427,6 +1429,7 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
         std::cout << "  Newton iter " << newton_iter << std::endl;
 
         const double norm_g = evaluate_state(typed_data);
+        last_result_.residual = norm_g;
         last_norm_g         = norm_g;
         std::cout << "    ||g|| = " << std::scientific << norm_g << std::endl;
 
@@ -1487,11 +1490,14 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
                               cudss_data_, dssA, dssX, dssB));
 
         if (h_enable_line_search_) {
+          ++last_result_.newton_iterations;
           if (!armijo_line_search(typed_data, norm_g)) {
             line_search_failed = true;
+            last_result_.line_search_failed = true;
             break;
           }
         } else {
+          ++last_result_.newton_iterations;
           cudss_solve_update_v_guess<<<numBlocks_update_v_guess,
                                        threadsPerBlock>>>(d_newton_solver_);
           cudss_solve_update_pos<<<numBlocks_update_pos, threadsPerBlock>>>(
@@ -1537,6 +1543,7 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
       if (n_constraints_ > 0) {
         const double norm_constraint =
             compute_l2_norm_cublas(d_constraint_ptr_, n_constraints_);
+        last_result_.constraint_error = norm_constraint;
         std::cout << "  Outer iter " << outer_iter
                   << ": ||c|| = " << std::scientific << norm_constraint
                   << std::endl;
@@ -1550,6 +1557,7 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
       }
 
       if (inner_converged && constraints_converged) {
+        last_result_.converged = true;
         break;
       }
     }

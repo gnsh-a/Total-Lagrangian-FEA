@@ -249,6 +249,9 @@ TEST(cudss_test, cudss_feat10) {
 
   for (int i = 0; i < 2; i++) {
     solver.Solve();
+    EXPECT_TRUE(solver.last_result().converged);
+    EXPECT_LT(solver.last_result().residual, params.inner_atol);
+    EXPECT_LT(solver.last_result().constraint_error, params.outer_tol);
 
     // Retrieve current positions
     Eigen::VectorXd x12_current, y12_current, z12_current;

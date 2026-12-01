@@ -37,8 +37,17 @@ struct SyncedNewtonParams {
   bool enable_line_search = false;
 };
 
+// Observations from the last cuDSS solve; does not change legacy acceptance.
+struct SyncedNewtonResult {
+  bool converged = false;
+  bool line_search_failed = false;
+  int newton_iterations = 0, outer_iterations = 0;
+  double residual = 0, constraint_error = 0;
+};
+
 class SyncedNewtonSolver : public SolverBase {
  public:
+  const SyncedNewtonResult& last_result() const { return last_result_; }
   SyncedNewtonSolver(ElementBase *data, int n_constraints)
       : h_data_(data),
         n_coef_(data->get_n_coef()),
@@ -393,6 +402,7 @@ class SyncedNewtonSolver : public SolverBase {
   void AnalyzeHessianSparsity();
 
  private:
+  SyncedNewtonResult last_result_;
   ElementBase *h_data_;
   ElementType type_;
   ElementBase *d_data_;
