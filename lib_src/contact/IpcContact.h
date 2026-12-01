@@ -64,6 +64,10 @@ class IpcContact {
   Eigen::MatrixXd Positions(const Eigen::MatrixXd& full_x) const;
   void ValidateInitial(const Eigen::MatrixXd& full_x) const;
   double StepSize(const Eigen::MatrixXd& from, const Eigen::MatrixXd& to) const;
+  // Certify the physical straight trajectory at dmin. Unlike StepSize, this
+  // does not impose the Newton search's extra relative-clearance margin.
+  bool IsStepCollisionFree(const Eigen::MatrixXd& from,
+                           const Eigen::MatrixXd& to) const;
   Evaluation Normal(const Eigen::MatrixXd& full_x, bool derivatives = true,
                     bool project_psd = true) const;
   Evaluation Friction(const Eigen::MatrixXd& full_velocity,

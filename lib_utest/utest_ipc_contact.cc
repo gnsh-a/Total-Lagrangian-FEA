@@ -67,11 +67,39 @@ TEST(IpcContact, SweptCrossingThicknessAndFilters) {
   const double a = c.StepSize(s.rest, end);
   EXPECT_GT(a, 0);
   EXPECT_LT(a, .35);
+  EXPECT_FALSE(c.IsStepCollisionFree(s.rest, end));
   c.ValidateInitial(s.rest + a * (end - s.rest));
   s.excluded_body_pairs = {{0, 1}};
   IpcContact excluded(s, config);
   EXPECT_DOUBLE_EQ(excluded.StepSize(s.rest, end), 1);
+  EXPECT_TRUE(excluded.IsStepCollisionFree(s.rest, end));
   EXPECT_EQ(excluded.Normal(s.rest).collisions, 0u);
+}
+TEST(IpcContact, TrajectoryCheckDoesNotRequireNewtonClearanceMargin) {
+  auto s   = Triangles();
+  auto end = s.rest;
+  end.bottomRows(3).col(2).setConstant(.00005);
+  // A tilted plane produces overlapping swept AABBs, even though the two
+  // triangles stay separated analytically throughout this closing motion.
+  const Eigen::Matrix3d R =
+      Eigen::AngleAxisd(.25, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  s.rest      = (s.rest * R.transpose()).eval();
+  s.full_rest = s.rest;
+  end         = (end * R.transpose()).eval();
+  auto config = Params();
+  config.dmin = 0;
+  IpcContact c(s, config);
+  EXPECT_LT(c.StepSize(s.rest, end), 1);
+  EXPECT_TRUE(c.IsStepCollisionFree(s.rest, end));
+  config.dmin = .0001;
+  IpcContact thick(s, config);
+  EXPECT_FALSE(thick.IsStepCollisionFree(s.rest, end));
+  auto outside_thickness = end;
+  outside_thickness.bottomRows(3).rowwise() += (.001 * R.col(2)).transpose();
+  EXPECT_TRUE(thick.IsStepCollisionFree(s.rest, outside_thickness));
+  auto crossing = end;
+  crossing.bottomRows(3).rowwise() -= (.011 * R.col(2)).transpose();
+  EXPECT_FALSE(c.IsStepCollisionFree(s.rest, crossing));
 }
 TEST(IpcContact, FrictionDerivativesDissipationAndCheckpoint) {
   auto s = Triangles();

@@ -493,10 +493,18 @@ IpcStepResult IpcNewtonSolver::TryStep(double h) {
           friction_change <= p.params.friction_tolerance) {
         // Physical path between committed states must also be feasible. This is
         // separate from the succession of Newton search directions.
-        if (p.model.FeasibleStep(snapshot.x, Unflatten(x)) < 1 ||
-            (p.contact && p.contact->StepSize(snapshot.x, Unflatten(x)) < 1))
-          throw std::runtime_error(
-              "Committed IPC trajectory is not collision/material feasible");
+        {
+          Timer timer(p.timings.ccd);
+          const auto end = Unflatten(x);
+          if (p.model.FeasibleStep(snapshot.x, end) < 1)
+            throw std::runtime_error(
+                "Committed IPC trajectory is not material feasible");
+          // StepSize includes extra clearance for Newton's line search. Check
+          // the physical trajectory at dmin, without that search margin.
+          if (p.contact && !p.contact->IsStepCollisionFree(snapshot.x, end))
+            throw std::runtime_error(
+                "Committed IPC trajectory is not collision free");
+        }
         p.model.SetPositions(Unflatten(x));
         p.model.data().CalcP();
         p.x_old   = snapshot.x;

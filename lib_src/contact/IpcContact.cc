@@ -314,6 +314,15 @@ double IpcContact::StepSize(const Eigen::MatrixXd& from,
     throw std::runtime_error("Invalid IPC CCD result");
   return a;
 }
+bool IpcContact::IsStepCollisionFree(const Eigen::MatrixXd& from,
+                                     const Eigen::MatrixXd& to) const {
+  const ipc::TightInclusionCCD verifier(
+      impl_->cfg.ccd_tolerance, ipc::TightInclusionCCD::DEFAULT_MAX_ITERATIONS,
+      1.0);
+  return ipc::is_step_collision_free(impl_->mesh, Positions(from),
+                                     Positions(to), impl_->cfg.dmin, nullptr,
+                                     verifier);
+}
 Evaluation IpcContact::Normal(const Eigen::MatrixXd& x, bool derivatives,
                               bool psd) const {
   const auto V = Positions(x);
