@@ -140,7 +140,8 @@ Every Newton direction is capped by Tight Inclusion CCD and a material path
 check. The latter finds the first determinant-floor crossing of each cubic
 `det(F(alpha))` at all 125 quadrature points, including interior crossings whose
 endpoints are positive. Before commitment, the straight physical trajectory
-between previous and next states is checked separately. These guarantees apply
+between previous and next states is checked separately at `dmin`, without the
+extra clearance margin used for Newton search steps. These guarantees apply
 to the **triangulated collision proxy and sampled material Jacobians**. They are
 not a proof that the curved quadratic boundary or every point in a curved T10
 volume is valid. Refine the surface/volume to control that approximation.
@@ -202,3 +203,11 @@ and explicit matrix-pattern lifecycle leave a path to GPU contact without changi
 the integration objective. Mixed ANCF/T10 coupling, GPU contact, material damping,
 adaptive barrier-stiffness selection and curved-boundary collision certification
 remain outside this version.
+
+## Existing brick demo comparison
+
+See [BRICK_COMPARISON.md](BRICK_COMPARISON.md) for the shared-scene native
+DEME/IPC runner, matching rules, commands, measurements and validation results.
+
+See [BRICK_ACCURACY.md](BRICK_ACCURACY.md) for the tolerance pilot and recovered
+DEME baseline, and [BRICK_TIMESTEP.md](BRICK_TIMESTEP.md) for the IPC timestep sweep.
