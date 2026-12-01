@@ -18,6 +18,7 @@
 #include <vector>
 #include <string_view>
 
+#include "brick_sliding_scene.h"
 #include "rigid_equivalent_utils.h"
 
 #include "../../lib_src/collision/DemeMeshCollisionSystem.h"
@@ -41,58 +42,7 @@ static void CheckCublas(cublasStatus_t status, const char* what) {
   }
 }
 
-static double TetVolume(const Eigen::Vector3d& p0, const Eigen::Vector3d& p1,
-                        const Eigen::Vector3d& p2, const Eigen::Vector3d& p3) {
-  const Eigen::Vector3d a = p1 - p0;
-  const Eigen::Vector3d b = p2 - p0;
-  const Eigen::Vector3d c = p3 - p0;
-  return std::abs(a.dot(b.cross(c))) / 6.0;
-}
-
-static double ComputeTetMeshVolume_T10_UsingCorners(
-    const Eigen::MatrixXd& nodes, const Eigen::MatrixXi& elements,
-    int elem_offset, int num_elems) {
-  double V = 0.0;
-  for (int e = 0; e < num_elems; ++e) {
-    const int idx = elem_offset + e;
-    const int n0  = elements(idx, 0);
-    const int n1  = elements(idx, 1);
-    const int n2  = elements(idx, 2);
-    const int n3  = elements(idx, 3);
-    const Eigen::Vector3d p0 = nodes.row(n0);
-    const Eigen::Vector3d p1 = nodes.row(n1);
-    const Eigen::Vector3d p2 = nodes.row(n2);
-    const Eigen::Vector3d p3 = nodes.row(n3);
-    V += TetVolume(p0, p1, p2, p3);
-  }
-  return V;
-}
-
-static double InferSlopeX0_FromZMin(const Eigen::MatrixXd& nodes,
-                                    const ANCFCPUUtils::MeshInstance& inst,
-                                    double z_eps = 1e-9) {
-  double z_min = 1e100;
-  for (int i = 0; i < inst.num_nodes; ++i) {
-    const int idx = inst.node_offset + i;
-    z_min         = std::min(z_min, nodes(idx, 2));
-  }
-
-  double sum_x = 0.0;
-  int count    = 0;
-  for (int i = 0; i < inst.num_nodes; ++i) {
-    const int idx = inst.node_offset + i;
-    if (std::abs(nodes(idx, 2) - z_min) <= z_eps) {
-      sum_x += nodes(idx, 0);
-      count++;
-    }
-  }
-  if (count == 0) {
-    return 0.0;
-  }
-  return sum_x / static_cast<double>(count);
-}
-
-int main(int argc, char** argv) {
+static int RunBrickSliding(int argc, char** argv) {
   std::cout << "========================================" << std::endl;
   std::cout << "Brick Sliding Simulation" << std::endl;
   std::cout << "========================================" << std::endl;
@@ -112,6 +62,8 @@ int main(int argc, char** argv) {
   std::string slope_key        = "02";
   int constraint_type          = 0;
   double young_E               = 1e7;
+  double material_damping      = 2e4;
+  bool strict_convergence      = false;
   double contact_cor          = contact_cor_default;
   double contact_mu_s         = contact_mu_s_default;
   double contact_mu_k         = contact_mu_k_default;
@@ -136,6 +88,10 @@ int main(int argc, char** argv) {
     cli.AddInt("constraint_type", constraint_type,
                "0: fix all slope nodes, 1: fix bottom face nodes only");
     cli.AddDouble("E", young_E, "Young's modulus (Pa)");
+    cli.AddDouble("material_damping", material_damping,
+                  "both Kelvin-Voigt damping coefficients (DEME only)");
+    cli.AddBool("strict_convergence", false,
+                "record solve status and stop on unconverged/nonfinite steps");
     cli.AddDouble("cor", contact_cor_default,
                   "contact restitution (CoR), range [0, 1]");
     cli.AddDouble("mu_s", contact_mu_s_default, "contact static friction mu_s");
@@ -161,6 +117,8 @@ int main(int argc, char** argv) {
     slope_key       = cli.GetString("slope");
     constraint_type = cli.GetInt("constraint_type");
     young_E         = cli.GetDouble("E");
+    material_damping = cli.GetDouble("material_damping");
+    strict_convergence = cli.GetBool("strict_convergence");
     contact_cor     = cli.GetDouble("cor");
     contact_mu_s    = cli.GetDouble("mu_s");
     contact_mu_k    = cli.GetDouble("mu_k");
@@ -200,43 +158,14 @@ int main(int argc, char** argv) {
               << " (expected 0 or 1)" << std::endl;
     return 1;
   }
+  if (!std::isfinite(material_damping) || material_damping < 0)
+    throw std::invalid_argument("Invalid material damping");
   if (young_E <= 0.0) {
     std::cerr << "Invalid --E: " << young_E << " (expected > 0)" << std::endl;
     return 1;
   }
 
-  if (slope_key == "1") {
-    slope_key = "01";
-  } else if (slope_key == "2") {
-    slope_key = "02";
-  } else if (slope_key == "3") {
-    slope_key = "03";
-  } else if (slope_key == "4") {
-    slope_key = "04";
-  }
-
-  double alpha = 0.0;
-  if (slope_key == "01") {
-    alpha = 0.18;
-  } else if (slope_key == "02") {
-    alpha = 0.197395560;
-  } else if (slope_key == "03") {
-    alpha = 0.244978663;
-  } else if (slope_key == "03p1") {
-    alpha = 0.2440372654;
-  } else if (slope_key == "03p2") {
-    alpha = 0.2459196179;
-  } else if (slope_key == "03p3") {
-    alpha = std::atan(0.247);
-  } else if (slope_key == "03p4") {
-    alpha = std::atan(0.248);
-  } else if (slope_key == "04") {
-    alpha = 0.25;
-  } else {
-    std::cerr << "Invalid --slope: " << slope_key
-              << " (expected 1|2|3|4|01|02|03|04|03p1|03p2|03p3|03p4)" << std::endl;
-    return 1;
-  }
+  const double alpha = ANCFPtest::BrickSlopeAngle(slope_key);
 
   std::string output_dir = "output/brick_sliding";
   if (!out_suffix.empty()) {
@@ -282,36 +211,21 @@ int main(int argc, char** argv) {
     }
   }
 
-  ANCFCPUUtils::MeshManager mesh_manager;
-
-  const std::string brick_node =
-      "data/meshes/ptest/brick/brick_medium.1.node";
-  const std::string brick_ele = "data/meshes/ptest/brick/brick_medium.1.ele";
-
-  const std::string slope_prefix =
-      std::string("data/meshes/ptest/slope/slope_") + slope_key + ".1";
-  const std::string slope_node = slope_prefix + ".node";
-  const std::string slope_ele  = slope_prefix + ".ele";
-
-  const int mesh_slope =
-      mesh_manager.LoadMesh(slope_node, slope_ele, "slope");
-  const int mesh_brick =
-      mesh_manager.LoadMesh(brick_node, brick_ele, "brick");
-
-  if (mesh_slope < 0 || mesh_brick < 0) {
-    std::cerr << "Failed to load meshes" << std::endl;
-    return 1;
-  }
-
-  const auto& inst_slope = mesh_manager.GetMeshInstance(mesh_slope);
-  const auto& inst_brick = mesh_manager.GetMeshInstance(mesh_brick);
-
+  const auto scene = ANCFPtest::MakeBrickSlidingScene(
+      slope_key, constraint_type, init_clearance);
+  const auto& inst_slope = scene.slope;
+  const auto& inst_brick = scene.brick;
+  const auto& initial_nodes = scene.nodes;
+  const auto& elements = scene.elements;
+  const double brick_rho0 = brick_mass_kg / scene.brick_volume;
+  const double slope_mass_kg = slope_rho0 * scene.slope_volume;
+  const int n_nodes = initial_nodes.rows();
+  const int n_elems = elements.rows();
   std::cout << "Loaded meshes:" << std::endl;
   std::cout << "  Slope: " << inst_slope.num_nodes << " nodes, "
             << inst_slope.num_elements << " elements" << std::endl;
   std::cout << "  Brick: " << inst_brick.num_nodes << " nodes, "
             << inst_brick.num_elements << " elements" << std::endl;
-
   std::cout << "Slope: " << slope_key << std::endl;
   std::cout << "Slope alpha (rad): " << alpha << std::endl;
   std::cout << "Contact CoR: " << contact_cor << std::endl;
@@ -319,180 +233,10 @@ int main(int argc, char** argv) {
   std::cout << "Contact mu_k: " << contact_mu_k << std::endl;
   std::cout << "Max steps: " << max_steps << std::endl;
   std::cout << "Export interval: " << export_interval << std::endl;
-
-  {
-    mesh_manager.TransformMesh(mesh_brick, ANCFCPUUtils::rotationY(-alpha));
-
-    const double x_target = 0.8;
-    const double y_target = 0.0;
-
-    mesh_manager.TranslateMesh(mesh_brick, x_target, y_target, 0.0);
-
-    const Eigen::MatrixXd& nodes1 = mesh_manager.GetAllNodes();
-
-    const Eigen::Vector3d n_raw(-std::tan(alpha), 0.0, 1.0);
-    const Eigen::Vector3d n = n_raw.normalized();
-
-    double brick_x_min = 1e100;
-    double brick_x_max = -1e100;
-    double brick_y_min = 1e100;
-    double brick_y_max = -1e100;
-    for (int i = 0; i < inst_brick.num_nodes; ++i) {
-      const int idx = inst_brick.node_offset + i;
-      brick_x_min   = std::min(brick_x_min, nodes1(idx, 0));
-      brick_x_max   = std::max(brick_x_max, nodes1(idx, 0));
-      brick_y_min   = std::min(brick_y_min, nodes1(idx, 1));
-      brick_y_max   = std::max(brick_y_max, nodes1(idx, 1));
-    }
-
-    const double margin_xy = 0.02;
-    const double x0        = brick_x_min - margin_xy;
-    const double x1        = brick_x_max + margin_xy;
-    const double y0        = brick_y_min - margin_xy;
-    const double y1        = brick_y_max + margin_xy;
-
-    double slope_b = -1e100;
-    int slope_count = 0;
-    for (int i = 0; i < inst_slope.num_nodes; ++i) {
-      const int idx = inst_slope.node_offset + i;
-      const double x = nodes1(idx, 0);
-      const double y = nodes1(idx, 1);
-      if (x < x0 || x > x1 || y < y0 || y > y1) {
-        continue;
-      }
-      const Eigen::Vector3d p = nodes1.row(idx);
-      slope_b                 = std::max(slope_b, n.dot(p));
-      slope_count++;
-    }
-    if (slope_count == 0) {
-      slope_b = -1e100;
-      for (int i = 0; i < inst_slope.num_nodes; ++i) {
-        const int idx           = inst_slope.node_offset + i;
-        const Eigen::Vector3d p = nodes1.row(idx);
-        slope_b                 = std::max(slope_b, n.dot(p));
-      }
-    }
-
-    double brick_min = 1e100;
-    for (int i = 0; i < inst_brick.num_nodes; ++i) {
-      const int idx           = inst_brick.node_offset + i;
-      const Eigen::Vector3d p = nodes1.row(idx);
-      brick_min               = std::min(brick_min, n.dot(p));
-    }
-
-    const double shift = (slope_b + init_clearance) - brick_min;
-    if (shift > 0.0) {
-      const Eigen::Vector3d t = shift * n;
-      mesh_manager.TranslateMesh(mesh_brick, t.x(), t.y(), t.z());
-    }
-
-    const double neighbor_r2 = 0.03 * 0.03;
-    double lift_z_needed     = 0.0;
-    {
-      const Eigen::MatrixXd& nodes2 = mesh_manager.GetAllNodes();
-
-      const auto PlaneZ = [&](double x, double y) {
-        return (slope_b - n.x() * x - n.y() * y) / n.z();
-      };
-
-      double bx0 = 1e100, bx1 = -1e100, by0 = 1e100, by1 = -1e100;
-      for (int i = 0; i < inst_brick.num_nodes; ++i) {
-        const int idx = inst_brick.node_offset + i;
-        bx0           = std::min(bx0, nodes2(idx, 0));
-        bx1           = std::max(bx1, nodes2(idx, 0));
-        by0           = std::min(by0, nodes2(idx, 1));
-        by1           = std::max(by1, nodes2(idx, 1));
-      }
-
-      const double margin_xy2 = 0.05;
-      bx0 -= margin_xy2;
-      bx1 += margin_xy2;
-      by0 -= margin_xy2;
-      by1 += margin_xy2;
-
-      std::vector<int> slope_candidates;
-      slope_candidates.reserve(static_cast<size_t>(inst_slope.num_nodes));
-      for (int i = 0; i < inst_slope.num_nodes; ++i) {
-        const int idx = inst_slope.node_offset + i;
-        const double x = nodes2(idx, 0);
-        const double y = nodes2(idx, 1);
-        if (x < bx0 || x > bx1 || y < by0 || y > by1) {
-          continue;
-        }
-        slope_candidates.push_back(idx);
-      }
-      if (slope_candidates.empty()) {
-        slope_candidates.reserve(static_cast<size_t>(inst_slope.num_nodes));
-        for (int i = 0; i < inst_slope.num_nodes; ++i) {
-          slope_candidates.push_back(inst_slope.node_offset + i);
-        }
-      }
-
-      for (int i = 0; i < inst_brick.num_nodes; ++i) {
-        const int bidx = inst_brick.node_offset + i;
-        const double bx = nodes2(bidx, 0);
-        const double by = nodes2(bidx, 1);
-        const double bz = nodes2(bidx, 2);
-
-        const double z_plane_b = PlaneZ(bx, by);
-        double res_support      = -1e100;
-        double nearest_d2 = 1e100;
-        double nearest_res = -1e100;
-        for (const int sidx : slope_candidates) {
-          const double dx = nodes2(sidx, 0) - bx;
-          const double dy = nodes2(sidx, 1) - by;
-          const double d2 = dx * dx + dy * dy;
-          const double z_plane_s = PlaneZ(nodes2(sidx, 0), nodes2(sidx, 1));
-          const double res       = nodes2(sidx, 2) - z_plane_s;
-          if (d2 < nearest_d2) {
-            nearest_d2 = d2;
-            nearest_res = res;
-          }
-          if (d2 <= neighbor_r2) {
-            res_support = std::max(res_support, res);
-          }
-        }
-        if (res_support < -1e50) {
-          res_support = nearest_res;
-        }
-
-        const double z_support = z_plane_b + res_support;
-        lift_z_needed =
-            std::max(lift_z_needed, (z_support + init_clearance) - bz);
-      }
-    }
-
-    if (lift_z_needed > 0.0) {
-      mesh_manager.TranslateMesh(mesh_brick, 0.0, 0.0, lift_z_needed);
-    }
-  }
-
-  const Eigen::MatrixXd& initial_nodes = mesh_manager.GetAllNodes();
-  const Eigen::MatrixXi& elements      = mesh_manager.GetAllElements();
-
-  const double brick_volume = ComputeTetMeshVolume_T10_UsingCorners(
-      initial_nodes, elements, inst_brick.element_offset,
-      inst_brick.num_elements);
-  if (brick_volume <= 0.0) {
-    std::cerr << "Invalid brick volume computed: " << brick_volume << std::endl;
-    return 1;
-  }
-  const double brick_rho0 = brick_mass_kg / brick_volume;
-  std::cout << "Brick volume: " << std::setprecision(15) << brick_volume
+  std::cout << "Brick volume: " << std::setprecision(15) << scene.brick_volume
             << " m^3" << std::endl;
   std::cout << "Brick rho0: " << brick_rho0 << " kg/m^3" << std::endl;
-
-  const double slope_volume = ComputeTetMeshVolume_T10_UsingCorners(
-      initial_nodes, elements, inst_slope.element_offset,
-      inst_slope.num_elements);
-  if (slope_volume <= 0.0) {
-    std::cerr << "Invalid slope volume computed: " << slope_volume << std::endl;
-    return 1;
-  }
-  const double slope_mass_kg = slope_rho0 * slope_volume;
-
-  const int n_nodes = mesh_manager.GetTotalNodes();
-  const int n_elems = mesh_manager.GetTotalElements();
+  std::cout << "Material damping: " << material_damping << std::endl;
 
   GPU_FEAT10_Data gpu_t10_data(n_elems, n_nodes);
   gpu_t10_data.Initialize();
@@ -504,46 +248,7 @@ int main(int argc, char** argv) {
     h_z12(i) = initial_nodes(i, 2);
   }
 
-  std::vector<int> fixed_node_indices;
-  if (constraint_type == 0) {
-    fixed_node_indices.reserve(static_cast<size_t>(inst_slope.num_nodes));
-    for (int i = 0; i < inst_slope.num_nodes; ++i) {
-      fixed_node_indices.push_back(inst_slope.node_offset + i);
-    }
-  } else {
-    const Eigen::Vector3d n_raw(-std::tan(alpha), 0.0, 1.0);
-    const Eigen::Vector3d n = n_raw.normalized();
-
-    double proj_min = 1e100;
-    double proj_max = -1e100;
-    for (int i = 0; i < inst_slope.num_nodes; ++i) {
-      const int idx           = inst_slope.node_offset + i;
-      const Eigen::Vector3d p = initial_nodes.row(idx);
-      const double proj       = n.dot(p);
-      proj_min                = std::min(proj_min, proj);
-      proj_max                = std::max(proj_max, proj);
-    }
-
-    const double span = proj_max - proj_min;
-    const double eps  = std::max(1e-9, 1e-6 * span);
-
-    fixed_node_indices.reserve(static_cast<size_t>(inst_slope.num_nodes));
-    for (int i = 0; i < inst_slope.num_nodes; ++i) {
-      const int idx           = inst_slope.node_offset + i;
-      const Eigen::Vector3d p = initial_nodes.row(idx);
-      const double proj       = n.dot(p);
-      if (proj <= proj_min + eps) {
-        fixed_node_indices.push_back(idx);
-      }
-    }
-
-    if (fixed_node_indices.empty()) {
-      fixed_node_indices.reserve(static_cast<size_t>(inst_slope.num_nodes));
-      for (int i = 0; i < inst_slope.num_nodes; ++i) {
-        fixed_node_indices.push_back(inst_slope.node_offset + i);
-      }
-    }
-  }
+  const auto& fixed_node_indices = scene.fixed_nodes;
   Eigen::VectorXi h_fixed_nodes(fixed_node_indices.size());
   for (size_t i = 0; i < fixed_node_indices.size(); ++i) {
     h_fixed_nodes(i) = fixed_node_indices[i];
@@ -561,7 +266,8 @@ int main(int argc, char** argv) {
                      h_z12, elements);
 
   const SolidMaterialProperties mat_default =
-      SolidMaterialProperties::SVK(young_E, 0.3, slope_rho0, 2e4, 2e4);
+      SolidMaterialProperties::SVK(young_E, 0.3, slope_rho0,
+                                   material_damping, material_damping);
   gpu_t10_data.ApplyMaterial(mat_default);
 
   gpu_t10_data.SetDensityForElementRange(inst_slope.element_offset,
@@ -669,6 +375,18 @@ int main(int argc, char** argv) {
 
   Eigen::VectorXd x12_current, y12_current, z12_current;
   Eigen::VectorXd v_xyz_current;
+  std::ofstream solver_status;
+  if (strict_convergence) {
+    solver_status.open(output_dir + "/solver_status.csv");
+    solver_status << "step,time,converged,residual,constraint_error,newton,outer\n"
+                  << std::setprecision(17);
+    if (rigid_logger) {
+      rigid_logger->WriteRow(0, -1, inst_brick.name,
+          ANCFPtest::ComputeRigidEquivalentForInstance(
+              h_x12, h_y12, h_z12, Eigen::VectorXd::Zero(3 * n_nodes),
+              lumped_mass, inst_brick));
+    }
+  }
 
   for (int step = 0; step < max_steps; ++step) {
     HANDLE_ERROR(cudaMemcpy(d_nodes_collision, gpu_t10_data.GetX12DevicePtr(),
@@ -709,13 +427,25 @@ int main(int argc, char** argv) {
     }
 
     solver.Solve();
+    if (strict_convergence) {
+      const auto& r = solver.last_result();
+      solver_status << step + 1 << ',' << (step + 1) * dt << ',' << r.converged
+                    << ',' << r.residual << ',' << r.constraint_error << ','
+                    << r.newton_iterations << ',' << r.outer_iterations << '\n';
+      solver_status.flush();
+      if (!r.converged || !std::isfinite(r.residual))
+        throw std::runtime_error("Unconverged DEME step " + std::to_string(step + 1));
+    }
 
     const bool do_log = (rigid_logger && (step % rigid_equiv_interval == 0));
     const bool do_export =
         (export_interval > 0 && (step % export_interval == 0));
 
-    if (do_log || do_export) {
+    if (do_log || do_export || strict_convergence) {
       gpu_t10_data.RetrievePositionToCPU(x12_current, y12_current, z12_current);
+      if (strict_convergence && (!x12_current.allFinite() ||
+          !y12_current.allFinite() || !z12_current.allFinite()))
+        throw std::runtime_error("Nonfinite DEME state at step " + std::to_string(step + 1));
     }
 
     if (do_log) {
@@ -765,4 +495,13 @@ int main(int argc, char** argv) {
 
   std::cout << "Output files in: " << output_dir << "/" << std::endl;
   return 0;
+}
+
+int main(int argc, char** argv) {
+  try {
+    return RunBrickSliding(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
 }

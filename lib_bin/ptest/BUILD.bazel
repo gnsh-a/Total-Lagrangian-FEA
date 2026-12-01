@@ -4,6 +4,13 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "brick_sliding_scene",
+    srcs = ["brick_sliding_scene.cc"],
+    hdrs = ["brick_sliding_scene.h"],
+    deps = ["//lib_utils:mesh_manager", "//lib_utils:cpu_utils", "@eigen//:eigen"],
+)
+
+cc_library(
     name = "rigid_equivalent_utils",
     srcs = ["rigid_equivalent_utils.cc"],
     hdrs = ["rigid_equivalent_utils.h"],
@@ -62,6 +69,7 @@ cc_binary(
         "//:data_meshes",
     ],
     deps = [
+        ":brick_sliding_scene",
         "//lib_src/collision:deme_mesh_collision_system",
         "//lib_src/elements:FEAT10Data",
         "//lib_src/solvers:FEAT10ConstraintManager",
@@ -70,6 +78,25 @@ cc_binary(
         "//lib_utils:cli_utils",
         "//lib_utils:cuda_utils",
         "//lib_utils:mesh_manager",
+        "//lib_utils:surface_trimesh_extract",
+        "//lib_utils:visualization_utils",
+        "@eigen//:eigen",
+    ],
+)
+
+# Opt-in target: legacy ptest binaries do not acquire an IPC dependency.
+cc_binary(
+    name = "brick_sliding_compare",
+    srcs = ["brick_sliding_compare.cc"],
+    data = ["//:data_meshes"],
+    linkopts = ["-L/usr/local/cuda/lib64", "-lnvrtc", "-lcuda", "-lcudart", "-lcublas", "-lcusparse", "-lcusolver", "-lcudss"],
+    deps = [
+        ":brick_sliding_scene",
+        "//lib_src/collision:deme_mesh_collision_system",
+        "//lib_src/solvers:ipc_newton",
+        "//lib_src/solvers:solvers_syncednewton",
+        "//lib_src/solvers:FEAT10ConstraintManager",
+        "//lib_utils:cli_utils",
         "//lib_utils:surface_trimesh_extract",
         "//lib_utils:visualization_utils",
         "@eigen//:eigen",
