@@ -409,6 +409,8 @@ class SyncedNewtonSolver : public SolverBase {
 
  private:
   friend struct SyncedNewtonAssemblyTestAccess;
+  void GrowContactPattern(
+      const std::vector<tlfea::contact::ContactEntry> &entries);
   Eigen::MatrixXd T10Positions() const;
   bool T10MaterialMotionValid() const;
   void CheckT10PhysicalStep(const Eigen::MatrixXd& start) const;
@@ -460,8 +462,9 @@ class SyncedNewtonSolver : public SolverBase {
   double *d_norm_temp_;  // Reusable temp for cuBLAS norms
 
   // Analysis reuse flags
-  bool fixed_sparsity_pattern_;  // User-set flag: if true, matrix structure is
-                                 // fixed
+  bool fixed_sparsity_pattern_;  // Allow refactorization while the pattern is
+                                 // unchanged.
+  unsigned symbolic_analyses_ = 0;
   bool analysis_done_;  // Internal state: tracks if analysis has been performed
   bool factorization_done_;  // Internal state: tracks if factorization has been
                              // performed (needed for refactorization)

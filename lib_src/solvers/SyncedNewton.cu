@@ -25,7 +25,9 @@
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -735,6 +737,63 @@ double SyncedNewtonSolver::RequireDescentSlope(const double* direction) const {
   return slope;
 }
 
+// Stage all replacement buffers before releasing the currently usable CSR.
+template <typename T>
+static auto NewContactCsrBuffer(size_t count, const T *source) {
+  T *ptr             = nullptr;
+  const size_t bytes = count * sizeof(T);
+  cudaError_t err    = cudaMalloc(&ptr, bytes);
+  if (err != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(err));
+  std::unique_ptr<T, decltype(&cudaFree)> buffer(ptr, &cudaFree);
+  err = source ? cudaMemcpy(ptr, source, bytes, cudaMemcpyHostToDevice)
+               : cudaMemset(ptr, 0, bytes);
+  if (err != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(err));
+  return buffer;
+}
+
+void SyncedNewtonSolver::GrowContactPattern(
+    const std::vector<tlfea::contact::ContactEntry> &entries) {
+  const int n = 3 * n_coef_;
+  std::vector<std::vector<int>> additions(n);
+  for (const auto &e : entries) {
+    if (e.row < 0 || e.row >= n || e.col < 0 || e.col >= n ||
+        !std::isfinite(e.value))
+      throw std::runtime_error("Invalid T10 contact tangent entry");
+    additions[e.row].push_back(e.col);
+    additions[e.col].push_back(e.row);
+  }
+  std::vector<int> rows(n + 1), cols(h_nnz_);
+  HANDLE_ERROR(cudaMemcpy(rows.data(), d_csr_row_offsets_,
+                          rows.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  HANDLE_ERROR(cudaMemcpy(cols.data(), d_csr_col_indices_,
+                          cols.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  std::vector<int> new_rows(n + 1), new_cols;
+  new_cols.reserve(cols.size());
+  for (int r = 0; r < n; ++r) {
+    auto &add = additions[r];
+    std::sort(add.begin(), add.end());
+    add.erase(std::unique(add.begin(), add.end()), add.end());
+    std::set_union(cols.begin() + rows[r], cols.begin() + rows[r + 1],
+                   add.begin(), add.end(), std::back_inserter(new_cols));
+    if (new_cols.size() > std::numeric_limits<int>::max())
+      throw std::overflow_error("T10 contact CSR exceeds 32-bit indexing");
+    new_rows[r + 1] = static_cast<int>(new_cols.size());
+  }
+  auto offsets = NewContactCsrBuffer(new_rows.size(), new_rows.data());
+  auto columns = NewContactCsrBuffer(new_cols.size(), new_cols.data());
+  auto values  = NewContactCsrBuffer<double>(new_cols.size(), nullptr);
+  HANDLE_ERROR(cudaFree(d_csr_row_offsets_));
+  HANDLE_ERROR(cudaFree(d_csr_col_indices_));
+  HANDLE_ERROR(cudaFree(d_csr_values_));
+  d_csr_row_offsets_ = offsets.release();
+  d_csr_col_indices_ = columns.release();
+  d_csr_values_      = values.release();
+  h_nnz_             = new_rows.back();
+  analysis_done_ = factorization_done_ = false;
+}
+
 void SyncedNewtonSolver::AnalyzeHessianSparsity() {
   if (sparse_hessian_initialized_)
     return;
@@ -1428,14 +1487,15 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
                             sizeof(int)));
   }
 
-  cudssMatrix_t dssA, dssB, dssX;
+  auto check_cudss = [&](cudssStatus_t result, const char *message) {
+    if (contact_ && result != CUDSS_STATUS_SUCCESS)
+      throw std::runtime_error(message);
+    CUDSS_OK(result);
+  };
+  cudssMatrix_t dssA = nullptr, dssB, dssX;
   const cudssMatrixType_t matrix_type =
       use_symmetric_constraint_hessian_ ? CUDSS_MTYPE_SYMMETRIC
                                         : CUDSS_MTYPE_SPD;
-  CUDSS_OK(cudssMatrixCreateCsr(
-      &dssA, n_dofs, n_dofs, h_nnz_, d_csr_row_offsets_, nullptr,
-      d_csr_col_indices_, d_csr_values_, CUDSS_R_32I, CUDSS_R_32I, CUDSS_R_64F,
-      matrix_type, CUDSS_MVIEW_UPPER, CUDSS_BASE_ZERO));
   CUDSS_OK(cudssMatrixCreateDn(&dssB, n_dofs, 1, n_dofs, d_r_, CUDSS_R_64F,
                                CUDSS_LAYOUT_COL_MAJOR));
   CUDSS_OK(cudssMatrixCreateDn(&dssX, n_dofs, 1, n_dofs, d_delta_v_, CUDSS_R_64F,
@@ -1443,25 +1503,35 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
 
   HANDLE_ERROR(cudaEventRecord(start));
 
-  // Analysis (symbolic) depends on the matrix structure (CSR pattern), not on
-  // the numeric values. Since this solver builds a fixed CSR pattern once and
-  // reuses it, analysis only needs to run once.
-  if (!analysis_done_) {
+  auto prepare_matrix = [&]() {
+    if (!dssA) {
+      check_cudss(
+          cudssMatrixCreateCsr(
+              &dssA, n_dofs, n_dofs, h_nnz_, d_csr_row_offsets_, nullptr,
+              d_csr_col_indices_, d_csr_values_, CUDSS_R_32I, CUDSS_R_32I,
+              CUDSS_R_64F, matrix_type, CUDSS_MVIEW_UPPER, CUDSS_BASE_ZERO),
+          "T10 contact cuDSS matrix binding failed");
+    }
+    if (analysis_done_)
+      return;
     const auto t0 = std::chrono::steady_clock::now();
     std::cout << "CuDSS analysis..." << std::endl;
-    CUDSS_OK(cudssExecute(cudss_handle_, CUDSS_PHASE_ANALYSIS, cudss_config_,
-                          cudss_data_, dssA, dssX, dssB));
+    check_cudss(cudssExecute(cudss_handle_, CUDSS_PHASE_ANALYSIS, cudss_config_,
+                             cudss_data_, dssA, dssX, dssB),
+                "T10 contact cuDSS analysis failed");
     analysis_done_ = true;
-    factorization_done_ =
-        false;  // Reset factorization flag when analysis is redone
-    const auto t1 = std::chrono::steady_clock::now();
-    const double secs =
-        std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0)
+    ++symbolic_analyses_;
+    factorization_done_ = false;
+    const auto secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
             .count();
     std::cout << "CuDSS analysis done (" << std::fixed << std::setprecision(3)
               << secs << " s)" << std::endl;
-  }
+  };
 
+  // In a contact solve, the first tangent determines the pattern to analyze.
+  if (!contact_)
+    prepare_matrix();
   const double armijo_c1          = 1e-4;
   const double armijo_shrink      = 0.5;
   const int max_armijo_backtracks = 16;
@@ -1650,12 +1720,6 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     return true;
   };
 
-  auto check_linear_solve = [&](cudssStatus_t result) {
-    if (contact_ && result != CUDSS_STATUS_SUCCESS)
-      throw std::runtime_error(
-          "T10 contact cuDSS factorization or solve failed");
-    CUDSS_OK(result);
-  };
   auto run_newton_iterations = [&](auto *typed_data) {
     cudss_solve_update_pos_prev<<<numBlocks_update_pos_prev, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
@@ -1719,6 +1783,38 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
 
         HANDLE_ERROR(cudaMemset(d_csr_values_, 0, h_nnz_ * sizeof(double)));
 
+        // Scatter contact first. If a new pair misses the FE pattern, discard
+        // the partial scatter and replay it into the zeroed, expanded matrix.
+        if (!contact_tangent.empty()) {
+          if (contact_tangent.size() > std::numeric_limits<int>::max())
+            throw std::overflow_error(
+                "T10 contact tangent exceeds 32-bit indexing");
+          thrust::device_vector<tlfea::contact::ContactEntry> entries(
+              contact_tangent);
+          thrust::device_vector<int> invalid(1, 0);
+          const int count = static_cast<int>(entries.size());
+          auto scatter    = [&]() {
+            assemble_contact_tangent<<<1 + (count - 1) / threadsPerBlock,
+                                       threadsPerBlock>>>(
+                thrust::raw_pointer_cast(entries.data()), count, n_dofs,
+                d_time_step_, d_csr_row_offsets_, d_csr_col_indices_,
+                d_csr_values_, thrust::raw_pointer_cast(invalid.data()));
+            HANDLE_ERROR(cudaGetLastError());
+            return invalid[0] == 0;
+          };
+          if (!scatter()) {
+            if (dssA) {
+              CUDSS_OK(cudssMatrixDestroy(dssA));
+              dssA = nullptr;
+            }
+            GrowContactPattern(contact_tangent);
+            invalid[0] = 0;
+            if (!scatter())
+              throw std::runtime_error(
+                  "Missing contact entry in expanded T10 CSR");
+          }
+        }
+
         assemble_sparse_hessian_mass<<<numBlocks_sparse_mass,
                                        threadsPerBlock>>>(
             typed_data, d_newton_solver_, d_csr_row_offsets_,
@@ -1747,33 +1843,20 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
 
         HANDLE_ERROR(cudaDeviceSynchronize());
 
-        if (!contact_tangent.empty()) {
-          thrust::device_vector<tlfea::contact::ContactEntry> entries(contact_tangent);
-          thrust::device_vector<int> invalid(1, 0);
-          const int count = static_cast<int>(entries.size());
-          assemble_contact_tangent<<<(count + threadsPerBlock - 1) / threadsPerBlock,
-                                     threadsPerBlock>>>(
-              thrust::raw_pointer_cast(entries.data()), count, n_dofs, d_time_step_,
-              d_csr_row_offsets_, d_csr_col_indices_, d_csr_values_,
-              thrust::raw_pointer_cast(invalid.data()));
-          HANDLE_ERROR(cudaGetLastError());
-          if (invalid[0])
-            throw std::runtime_error("Invalid contact tangent or missing Newton CSR entry");
-        }
-
+        prepare_matrix();
         cudssPhase_t factor_phase =
             (fixed_sparsity_pattern_ && factorization_done_)
                 ? CUDSS_PHASE_REFACTORIZATION
                 : CUDSS_PHASE_FACTORIZATION;
-        check_linear_solve(cudssExecute(cudss_handle_, factor_phase,
-                                        cudss_config_, cudss_data_, dssA, dssX,
-                                        dssB));
+        check_cudss(cudssExecute(cudss_handle_, factor_phase, cudss_config_,
+                                 cudss_data_, dssA, dssX, dssB),
+                    "T10 contact cuDSS factorization or solve failed");
         factorization_done_ = true;
 
         HANDLE_ERROR(cudaMemset(d_delta_v_, 0, n_dofs * sizeof(double)));
-        check_linear_solve(cudssExecute(cudss_handle_, CUDSS_PHASE_SOLVE,
-                                        cudss_config_, cudss_data_, dssA, dssX,
-                                        dssB));
+        check_cudss(cudssExecute(cudss_handle_, CUDSS_PHASE_SOLVE,
+                                 cudss_config_, cudss_data_, dssA, dssX, dssB),
+                    "T10 contact cuDSS factorization or solve failed");
 
         const double slope = contact_ ? RequireDescentSlope(d_delta_v_) : 0.;
         if (contact_ || h_enable_line_search_) {
@@ -1858,7 +1941,8 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
   };
 
   auto destroy_matrices = [&]() {
-    CUDSS_OK(cudssMatrixDestroy(dssA));
+    if (dssA)
+      CUDSS_OK(cudssMatrixDestroy(dssA));
     CUDSS_OK(cudssMatrixDestroy(dssB));
     CUDSS_OK(cudssMatrixDestroy(dssX));
   };

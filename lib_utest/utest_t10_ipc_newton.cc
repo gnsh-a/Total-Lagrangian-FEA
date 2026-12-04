@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <Eigen/Geometry>
+#include <algorithm>
 #include <ipc/collisions/normal/normal_collisions.hpp>
 #include <ipc/potentials/barrier_potential.hpp>
 #include <limits>
@@ -75,7 +77,20 @@ struct SyncedNewtonAssemblyTestAccess {
     EXPECT_THROW(solver.RequireDescentSlope(solver.d_g_), std::runtime_error);
   }
 
-  static NewtonResult Read(const SyncedNewtonSolver& solver) {
+  static unsigned Analyses(const SyncedNewtonSolver& solver) {
+    return solver.symbolic_analyses_;
+  }
+
+  static Eigen::VectorXd Direction(const SyncedNewtonSolver& solver) {
+    Eigen::VectorXd dv(3 * solver.n_coef_);
+    HANDLE_ERROR(cudaMemcpy(dv.data(), solver.d_delta_v_,
+                            dv.size() * sizeof(double),
+                            cudaMemcpyDeviceToHost));
+    return dv;
+  }
+
+  static NewtonResult Read(const SyncedNewtonSolver& solver,
+                           std::vector<std::vector<int>>* pattern = nullptr) {
     const int n = 3 * solver.n_coef_, nnz = solver.h_nnz_;
     Eigen::VectorXi rows(n + 1), cols(nnz);
     Eigen::VectorXd values(nnz), rhs(n), velocity(n), gradient(n);
@@ -91,7 +106,11 @@ struct SyncedNewtonAssemblyTestAccess {
     download(velocity, solver.d_v_guess_);
     download(gradient, solver.d_g_);
     Eigen::MatrixXd matrix = Eigen::MatrixXd::Zero(n, n);
+    if (pattern)
+      pattern->resize(n);
     for (int r = 0; r < n; ++r) {
+      if (pattern)
+        (*pattern)[r].assign(cols.data() + rows[r], cols.data() + rows[r + 1]);
       for (int k = rows[r]; k < rows[r + 1]; ++k) {
         if (cols[k] >= r)
           matrix(r, cols[k]) = matrix(cols[k], r) = values[k];
@@ -648,6 +667,134 @@ TEST_F(IpcNewton, LoadedBlockSettlesOnFixedPlate) {
   record("final_max_nodal_speed_m_s", speed);
   record("settled_window_max_relative_force_error", window_max_error);
   record("settled_window_max_nodal_speed_m_s", window_max_speed);
+}
+
+TEST_F(IpcNewton, TwoBodyContactGrowsAndReusesNewtonPattern) {
+  const int lower_nodes = rest.rows();
+  const int upper_id    = manager.LoadMesh("data/meshes/T10/cube.1.node",
+                                           "data/meshes/T10/cube.1.ele");
+  ASSERT_GE(upper_id, 0);
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  pose.topLeftCorner<3, 3>() =
+      (Eigen::AngleAxisd(-.52, Eigen::Vector3d::UnitY()) *
+       Eigen::AngleAxisd(.47, Eigen::Vector3d::UnitX()))
+          .toRotationMatrix();
+  pose.topRightCorner<3, 1>() << .31, .07, rest.col(2).maxCoeff() + .16;
+  manager.TransformMesh(upper_id, pose);
+  rest                  = manager.GetAllNodes();
+  zero                  = Eigen::VectorXd::Zero(3 * rest.rows());
+  const int upper_nodes = rest.rows() - lower_nodes;
+  const auto upper      = ANCFCPUUtils::ExtractSurfaceTriMesh(
+           rest, manager.GetAllElements(), manager.GetMeshInstance(upper_id));
+  T10IpcContact contact(surface, rest, upper, .05, stiffness);
+  Eigen::MatrixXd active = rest;
+  active.col(2).head(lower_nodes).array() += .045;
+  active.col(2).tail(upper_nodes).array() -= .090;
+  std::vector<tlfea::contact::ContactEntry> entries;
+  contact.Evaluate(active, &entries);
+  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(zero.size(), zero.size());
+  for (const auto& entry : entries)
+    H(entry.row, entry.col) += entry.value;
+  const int na = 3 * lower_nodes, nb = 3 * upper_nodes;
+  const auto cross = H.topRightCorner(na, nb);
+  ASSERT_GT(cross.norm(), 0.);
+
+  GPU_FEAT10_Data data(manager.GetAllElements().rows(), rest.rows());
+  Initialize(data);
+  SyncedNewtonSolver solver(&data, 0);
+  solver.Setup();
+  solver.SetFixedSparsityPattern(true);  // Exercise numerical refactorization.
+  solver.SetT10Contact(&contact);
+  double worst_linear_error = 0.;
+  using Pattern             = std::vector<std::vector<int>>;
+  auto probe = [&](const Eigen::MatrixXd& x, double h, Pattern& pattern) {
+    // Set the linearization point explicitly and perform one real cuDSS solve.
+    data.UpdatePositions(x.col(0), x.col(1), x.col(2));
+    solver.SetInitialVelocity(zero);
+    SyncedNewtonParams p{1e-9, .1, 1e-8, 1., 1, 1, h, true};
+    solver.SetParameters(&p);
+    solver.Solve();
+    auto system   = SyncedNewtonAssemblyTestAccess::Read(solver, &pattern);
+    const auto dv = SyncedNewtonAssemblyTestAccess::Direction(solver);
+    const double error =
+        (system.matrix * dv + system.residual).norm() / system.residual.norm();
+    EXPECT_LT(error, 1e-8);
+    worst_linear_error = std::max(worst_linear_error, error);
+    return system.matrix;
+  };
+
+  Pattern base_pattern, active_pattern, cleared_pattern;
+  for (double h : {.002, .005}) {
+    SCOPED_TRACE(h);
+    const Eigen::MatrixXd base = probe(rest, h, base_pattern);
+    EXPECT_TRUE(base.topRightCorner(na, nb).isZero(0.));
+    EXPECT_EQ(SyncedNewtonAssemblyTestAccess::Analyses(solver),
+              h == .002 ? 1u : 2u);
+    const Eigen::MatrixXd K = probe(active, h, active_pattern);
+    const double error =
+        (K.topRightCorner(na, nb) - h * cross).norm() / (h * cross.norm());
+    EXPECT_LT(error, 1e-7);
+    // The two states differ by rigid translations. Subtraction also checks
+    // all the on-body entries for lost FE values or duplicated contact terms.
+    EXPECT_LT((K - base - h * H).norm() / (h * H.norm()), 1e-7);
+    ASSERT_EQ(base_pattern.size(), active_pattern.size());
+    int before_nnz = 0, after_nnz = 0;
+    for (int r = 0; r < H.rows(); ++r) {
+      // Compare the exact sorted union, including both symmetric entries.
+      auto expected = base_pattern[r];
+      for (int c = 0; c < H.cols(); ++c) {
+        if (H(r, c) != 0. || H(c, r) != 0.)
+          expected.push_back(c);
+      }
+      std::sort(expected.begin(), expected.end());
+      expected.erase(std::unique(expected.begin(), expected.end()),
+                     expected.end());
+      EXPECT_EQ(active_pattern[r], expected);
+      before_nnz += base_pattern[r].size();
+      after_nnz += active_pattern[r].size();
+    }
+    EXPECT_EQ(SyncedNewtonAssemblyTestAccess::Analyses(solver), 2u);
+    if (h == .002) {
+      EXPECT_GT(after_nnz, before_nnz);
+      RecordProperty("base_stored_entries", before_nnz);
+      RecordProperty("active_stored_entries", after_nnz);
+    }
+    const Eigen::MatrixXd cleared = probe(rest, h, cleared_pattern);
+    EXPECT_EQ(cleared_pattern, active_pattern);
+    EXPECT_EQ(SyncedNewtonAssemblyTestAccess::Analyses(solver), 2u);
+    EXPECT_TRUE(cleared.topRightCorner(na, nb).isZero(0.));
+    EXPECT_LT((cleared - base).norm() / base.norm(), 1e-12);
+    RecordProperty(h == .002 ? "h002_cross_error" : "h005_cross_error",
+                   (testing::Message() << error).GetString());
+  }
+
+  // Start outside activation over a different triangle. The first iteration
+  // binds the existing matrix; the incoming velocity activates new slots
+  // during the same Solve(), while that descriptor is still live.
+  Eigen::MatrixXd approach = rest;
+  approach.col(0).tail(upper_nodes).array() += .5;
+  approach.col(2).tail(upper_nodes).array() -= .109;
+  ASSERT_TRUE(contact.Evaluate(approach, nullptr).isZero(0.));
+  data.UpdatePositions(approach.col(0), approach.col(1), approach.col(2));
+  Eigen::VectorXd incoming = zero;
+  for (int n = lower_nodes; n < rest.rows(); ++n)
+    incoming[3 * n + 2] = -.4;
+  solver.SetInitialVelocity(incoming);
+  HANDLE_ERROR(cudaMemcpy(solver.GetVelocityGuessDevicePtr(), zero.data(),
+                          zero.size() * sizeof(double),
+                          cudaMemcpyHostToDevice));
+  SyncedNewtonParams p{1e-7, 0., 1e-8, 1., 1, 16, .005, true};
+  solver.SetParameters(&p);
+  solver.Solve();
+  const auto end = SyncedNewtonAssemblyTestAccess::State(solver);
+  EXPECT_GT(contact.Evaluate(end.positions, nullptr).norm(), 0.);
+  EXPECT_GT(SyncedNewtonAssemblyTestAccess::Analyses(solver), 2u);
+  RecordProperty(
+      "analyses_after_new_triangle",
+      static_cast<int>(SyncedNewtonAssemblyTestAccess::Analyses(solver)));
+  RecordProperty("worst_relative_linear_residual",
+                 (testing::Message() << worst_linear_error).GetString());
+  data.Destroy();
 }
 
 }  // namespace

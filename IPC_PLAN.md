@@ -138,6 +138,27 @@ The test loaded two copies of the six-element cube into one mesh manager (54 FE 
 
 All 26 GoogleTest cases in the six Phase 3 targets passed with test-result caching disabled. The two-body cases exercise the CPU contact adapter. Phase 7B adds the cross-body entries to the GPU Newton matrix.
 
+## Phase 7B verification
+
+The GPU Newton matrix grows when an active contact entry first needs a missing row/column pair. The solver merges those entries and their transposes with the existing FE and constraint pattern, rebinds the sparse matrix, and runs cuDSS symbolic analysis before factorization. Subsequent assemblies clear the values and reuse the stored slots. Pattern growth runs on the CPU only when the GPU assembly detects a missing slot. The cuDSS handle and solver data persist across these analyses. [cuDSS 0.8 data types](https://docs.nvidia.com/cuda/cudss/0.8.0/types.html)
+
+The test uses the two Phase 7A cubes and explicitly sets separated and active configurations to inspect a known Newton linearization. It reads the matrix and solved direction from GPU memory. The test also runs a timestep that starts clear over another triangle and acquires new contact entries between Newton iterations.
+
+| Check | Measured result |
+|---|---|
+| First activation | Stored entries grew from 7,074 to 7,088. Every GPU row matched the sorted union of its original entries and the active symmetric contact pattern. |
+| Cross-body block | Relative errors against the raw Toolkit block times the timestep were 0 at 0.002 s and 0 at 0.005 s. The tolerance was 1e-7. Subtracting the FE matrix also verified the full contact contribution, including the on-body blocks. |
+| Separation and reuse | The cross block returned to zero. Repeated activation, separation, and the timestep change reused the same stored pattern and symbolic analysis. The largest relative linear residual over these matrix probes was 5.24e-16. |
+| Activation inside a solve | cuDSS performed one analysis for the separated cubes and a second for their first contact. Contact on a different triangle during a Newton timestep brought the total to 3. |
+
+All 27 GoogleTest cases across the six Phase 3 targets passed with test-result caching disabled. CUDA 12.8 Compute Sanitizer memcheck also passed the focused matrix-growth test with zero errors. To reproduce the assembly case, run
+
+```sh
+bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
+  --nocache_test_results --test_output=errors \
+  --test_filter=IpcNewton.TwoBodyContactGrowsAndReusesNewtonPattern //lib_utest:utest_t10_ipc_newton
+```
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.
