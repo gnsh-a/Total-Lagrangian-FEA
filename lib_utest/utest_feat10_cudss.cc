@@ -142,11 +142,10 @@ TEST(cudss_test, cudss_feat10) {
   }
 
   // Distribute 5000N equally across these nodes in x direction
-  if (force_node_indices.size() > 0) {
-    double force_per_node = 5000.0 / force_node_indices.size();
-    for (int node_idx : force_node_indices) {
-      h_f_ext(3 * node_idx + 0) = force_per_node;  // x direction
-    }
+  ASSERT_FALSE(force_node_indices.empty());
+  const double force_per_node = 5000.0 / force_node_indices.size();
+  for (int node_idx : force_node_indices) {
+    h_f_ext(3 * node_idx + 0) = force_per_node;  // x direction
   }
 
   gpu_t10_data.SetExternalForce(h_f_ext);
@@ -160,6 +159,10 @@ TEST(cudss_test, cudss_feat10) {
   // Call Setup with all required parameters
   gpu_t10_data.Setup(tet5pt_x_host, tet5pt_y_host, tet5pt_z_host,
                      tet5pt_weights_host, h_x12, h_y12, h_z12, elements);
+
+  Eigen::VectorXd stored_force;
+  gpu_t10_data.RetrieveExternalForceToCPU(stored_force);
+  ASSERT_EQ((stored_force - h_f_ext).squaredNorm(), 0.0);
 
   gpu_t10_data.ApplyMaterial(mat_beam);
 
