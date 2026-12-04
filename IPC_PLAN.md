@@ -188,6 +188,16 @@ bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
   '--test_filter=IpcNewton.FreeCubesExchangeMomentumAndSeparate*' //lib_utest:utest_t10_ipc_newton
 ```
 
+## Phase 7C line-search recheck
+
+At the original step 39 failure, the error in the evaluated elastic change was about 8.37e-14. An independent calculation using the nodal velocity increment gave a decrease of 5.39e-15 in the total velocity potential. The full correction reduced the residual to 2.22e-11.
+
+When the usual energy comparison rejects a feasible trial that reaches Newton's configured tolerance, the solver now checks Armijo again using the change in potential. It computes the SVK strain-energy increment from the nodal velocity correction, factors the kinetic and augmented-Lagrangian differences, includes external work, and takes the difference of Toolkit's endpoint barrier energies. The comments in `T10PotentialChange` derive the strain increment and explain the midpoint formula. The acceptance threshold is the original Armijo bound.
+
+The focused run at 1e-7 passed step 39 and accepted 178 steps before exhausting the search at step 179. The six-target run passed 28 of 29 cases. Its 1e-5 trajectory completed all 217 steps, and its 1e-7 case stopped at step 144. The uphill-direction, exhausted-search rollback, and swept-feasibility cases passed. The exact later failure step varies between runs.
+
+A separate replay with an observer captured a rejection at step 69. One feasible full correction reduced the residual from 6.22e-7 to 2.38e-11. The independent SVK change agreed with elastic force work to about 2e-22. The scaled Toolkit barrier endpoint difference disagreed with the change estimated from its gradients by 3.18e-13. Combining the factored FE terms with the endpoint barrier difference gave approximately +3.18e-13. With the gradient-based barrier estimate, the total change was approximately -1.47e-16. This identifies the remaining precision issue on that trial. The two-body acceptance milestone at 1e-7 remains open.
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.

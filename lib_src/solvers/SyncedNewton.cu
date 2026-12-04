@@ -544,6 +544,71 @@ struct T10PotentialTerm {
   }
 };
 
+// Re-evaluate the change in the line-search potential. Factor the FE energy
+// differences before summing them and include the Toolkit barrier difference
+// once, scaled by 1/h to match the velocity formulation.
+struct T10PotentialChange {
+  GPU_FEAT10_Data *data;
+  SyncedNewtonSolver *solver;
+  const double *base_velocity;
+  const double *base_constraint;
+  double barrier_change;
+
+  __device__ double operator()(int i) const {
+    const double h  = solver->solver_time_step();
+    const auto v    = solver->v_guess();
+    const auto prev = solver->v_prev();
+    double change   = i == 0 ? barrier_change / h : 0.;
+    if (i < 3 * solver->get_n_coef()) {
+      // The difference of a quadratic is its midpoint gradient times the step.
+      double momentum = 0.;
+      const int row   = i / 3;
+      for (int k = data->csr_offsets()[row]; k < data->csr_offsets()[row + 1];
+           ++k) {
+        const int j = 3 * data->csr_columns()[k] + i % 3;
+        momentum += data->csr_values()[k] *
+                    (0.5 * ((base_velocity[j] - prev[j]) + (v[j] - prev[j])));
+      }
+      change += (v[i] - base_velocity[i]) * (momentum / h - data->f_ext()[i]);
+    }
+    if (i < solver->gpu_n_constraints()) {
+      const double c0 = base_constraint[i], c1 = data->constraint()[i];
+      change += (c1 - c0) * (solver->lambda_guess()[i] +
+                             0.5 * (*solver->solver_rho()) * (c1 + c0));
+    }
+    constexpr int nq = Quadrature::N_QP_T10_5;
+    if (i < data->gpu_n_elem() * nq) {
+      const int e = i / nq, q = i % nq;
+      const auto gradients = data->grad_N_ref(e, q);
+      Eigen::Matrix3d dF   = Eigen::Matrix3d::Zero();
+      // x = x_n + h*v, so dF = sum_a (h*dv_a) outer grad(N_a).
+      // Computing dF directly preserves updates that round away when forming
+      // two deformation gradients independently from world coordinates.
+      for (int a = 0; a < Quadrature::N_NODE_T10_10; ++a) {
+        const int node = data->element_connectivity()(e, a);
+        for (int axis = 0; axis < 3; ++axis) {
+          const int dof = 3 * node + axis;
+          dF.row(axis) +=
+              (h * (v[dof] - base_velocity[dof])) * gradients.row(a);
+        }
+      }
+      const Eigen::Matrix3d F1   = data->F(e, q);
+      const Eigen::Matrix3d Fmid = F1 - 0.5 * dF;
+      const Eigen::Matrix3d dE =
+          0.5 * (Fmid.transpose() * dF + dF.transpose() * Fmid);
+      // SVK is quadratic in Green strain. Its exact energy change uses the
+      // average of the endpoint strains, which differs from strain at Fmid.
+      const Eigen::Matrix3d Emid =
+          0.5 * (F1.transpose() * F1 - Eigen::Matrix3d::Identity() - dE);
+      const auto mat    = data->mesh_material(e);
+      const double dpsi = 2. * mat.mu * Emid.cwiseProduct(dE).sum() +
+                          mat.lambda * Emid.trace() * dE.trace();
+      change += data->tet5pt_weights(q) * data->detJ_ref(e, q) * dpsi / h;
+    }
+    return change;
+  }
+};
+
 template <typename ElementType>
 __device__ double solver_grad_L(int tid, ElementType *data,
                                 SyncedNewtonSolver *d_solver) {
@@ -1594,23 +1659,27 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     cudss_solve_compute_grad_l<<<numBlocks_grad_l, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
   };
+  const int potential_terms =
+      std::max({n_dofs, n_constraints_, n_beam_ * Quadrature::N_QP_T10_5});
+  auto sum_potential_terms = [&](const auto &term) {
+    const auto first = thrust::make_counting_iterator(0);
+    return thrust::transform_reduce(thrust::device, first,
+                                    first + potential_terms, term, 0.,
+                                    thrust::plus<double>());
+  };
+  double barrier_energy = 0.;
   auto evaluate_state = [&](auto *typed_data,
                             std::vector<tlfea::contact::ContactEntry> *tangent =
                                 nullptr) {
     evaluate_fe(typed_data);
     if (contact_) {
-      const auto positions  = T10Positions();
-      double barrier_energy = 0.;
+      const auto positions = T10Positions();
+      barrier_energy = 0.;
       const Eigen::VectorXd gradient =
           contact_->Evaluate(positions, tangent, &barrier_energy);
-      const int count =
-          std::max({n_dofs, n_constraints_, n_beam_ * Quadrature::N_QP_T10_5});
-      const auto first = thrust::make_counting_iterator(0);
-      trial_potential_ = thrust::transform_reduce(
-          thrust::device, first, first + count,
-          T10PotentialTerm{static_cast<GPU_FEAT10_Data *>(d_data_),
-                           d_newton_solver_, barrier_energy},
-          0., thrust::plus<double>());
+      trial_potential_ = sum_potential_terms(
+            T10PotentialTerm{static_cast<GPU_FEAT10_Data *>(d_data_),
+                           d_newton_solver_, barrier_energy});
       if (gradient.size() != n_dofs)
         throw std::runtime_error("Invalid T10 contact gradient size");
       if (!std::isfinite(trial_potential_) || !gradient.allFinite()) {
@@ -1631,8 +1700,12 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     return compute_l2_norm_cublas(d_g_, n_dofs);
   };
 
-  auto armijo_line_search = [&](auto *typed_data, double norm_g, double slope,
-                                double &accepted_norm) {
+  auto residual_converged = [&](double norm, double initial_norm) {
+    return norm < h_inner_atol_ || (h_inner_rtol_ > 0. && initial_norm > 0. &&
+                                    norm <= h_inner_rtol_ * initial_norm);
+  };
+  auto armijo_line_search = [&](auto *typed_data, double norm_g, double norm_g0,
+                                double slope, double &accepted_norm) {
     const double phi0 = contact_ ? trial_potential_ : 0.5 * norm_g * norm_g;
 
     if (!copy_device_vector(d_v_guess_, d_dv_,
@@ -1643,7 +1716,15 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     double alpha          = 1.0;
     double accepted_alpha = -1.0;
     Eigen::MatrixXd base;
+    const double base_barrier = barrier_energy;
+    thrust::device_vector<double> base_constraints;
     if (contact_) {
+      // A trial overwrites c on the device. The multipliers stay fixed during
+      // this search, so only the base constraint values need a snapshot.
+      if (n_constraints_ > 0) {
+        const auto c = thrust::device_pointer_cast(d_constraint_ptr_);
+        base_constraints.assign(c, c + n_constraints_);
+      }
       base = T10Positions();
       if (!axpy_host_alpha(1., d_delta_v_, d_v_guess_, "form full CCD trial"))
         return false;
@@ -1685,9 +1766,21 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
       // Near stationarity the predicted energy decrease can be smaller than
       // rounding in the total potential. Require residual improvement there.
       const bool unresolved = contact_ && -alpha * slope <= roundoff;
-      const bool accept =
+      bool accept =
           unresolved ? phi_trial <= phi0 + roundoff && trial_norm_g < norm_g
                      : phi_trial <= phi0 + decrease;
+      // Near a stationary point the endpoint energies can round to the wrong
+      // ordering. Recheck a feasible, converged trial with the same Armijo
+      // bound applied to the energy change itself. The residual alone cannot
+      // establish descent.
+      if (!accept && contact_ && std::isfinite(phi_trial) &&
+          residual_converged(trial_norm_g, norm_g0)) {
+        const double change = sum_potential_terms(T10PotentialChange{
+            static_cast<GPU_FEAT10_Data *>(d_data_), d_newton_solver_, d_dv_,
+            thrust::raw_pointer_cast(base_constraints.data()),
+            barrier_energy - base_barrier});
+        accept              = std::isfinite(change) && change <= decrease;
+      }
       if (std::isfinite(trial_norm_g) && std::isfinite(phi_trial) && accept) {
         accepted_norm  = trial_norm_g;
         accepted_alpha = alpha;
@@ -1771,8 +1864,7 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
           norm_g0 = norm_g;
         }
 
-        if (norm_g < h_inner_atol_ || (h_inner_rtol_ > 0.0 && norm_g0 > 0.0 &&
-                                       norm_g <= h_inner_rtol_ * norm_g0)) {
+        if (residual_converged(norm_g, norm_g0)) {
           inner_converged = true;
           break;
         }
@@ -1860,15 +1952,13 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
 
         const double slope = contact_ ? RequireDescentSlope(d_delta_v_) : 0.;
         if (contact_ || h_enable_line_search_) {
-          if (!armijo_line_search(typed_data, norm_g, slope, last_norm_g)) {
+          if (!armijo_line_search(typed_data, norm_g, norm_g0, slope, last_norm_g)) {
             if (contact_)
               throw std::runtime_error("T10 contact line search exhausted");
             line_search_failed = true;
             break;
           }
-          if (contact_ && (last_norm_g < h_inner_atol_ ||
-                           (h_inner_rtol_ > 0. &&
-                            last_norm_g <= h_inner_rtol_ * norm_g0))) {
+          if (contact_ && residual_converged(last_norm_g, norm_g0)) {
             inner_converged = true;
             break;
           }
