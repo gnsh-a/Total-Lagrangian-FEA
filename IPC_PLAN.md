@@ -1,0 +1,45 @@
+# Frictionless IPC in TL-FEA
+
+The first milestone is an undamped SVK T10 block that approaches a fixed triangulated plate, develops the expected normal reaction, and stays on its original side of the plate. The second is two deformable T10 bodies exchanging equal and opposite contact forces in one Newton solve.
+
+Use the existing backward Euler `SyncedNewtonSolver`, cuDSS and T10 boundary extractor. One small CPU contact module owns the IPC Toolkit collision mesh. Give it trial surface positions to obtain normal barrier energy, gradient and Hessian, and a swept start/end position to obtain a safe step. Use one fixture through the first milestone. Friction and GPU contact are follow-up work.
+
+## Phase 0 verification
+
+Completed on branch `gnsh/ipc-frictionless` at `5bf62b1`, based on `2fffca8`. The baseline sparse-mass and cuDSS targets passed all four GoogleTest cases before the change. Afterward the same two targets passed again, as did all three cases in `utest_t10_mass_positive`. The unit-density reference tetrahedron has total mass 1/6 within 1e-14. The test also checks positive definiteness, independence from moving constraint targets, and rejection of inverted reference geometry. The cuDSS test checks that setup preserves its pre-applied 5,000 N load. Its two final residual norms were 8.438e-3 and 7.656e-3 against a tolerance of 1e-2.
+
+Reproduce on the RTX 3070 Ti with CUDA 12.8 and Bazel 9.2.0. This checkout's lockfile format is 18 while Bazel 9.2 expects 28, so both runs used the same command-line lockfile override. Test-result caching was disabled.
+
+```sh
+USE_BAZEL_VERSION=9.2.0 bazel test \
+  --repo_env=CUDA_PATH=/usr/local/cuda-12.8 --lockfile_mode=off \
+  --nocache_test_results --local_test_jobs=1 --test_output=errors \
+  //lib_utest:utest_sparse_mass //lib_utest:utest_feat10_cudss \
+  //lib_utest:utest_t10_mass_positive
+```
+
+## Implementation order
+
+Each row is one reviewable change. Its check should pass before building the next behavior on top.
+
+| Phase | Change | Verification |
+|---|---|---|
+| 0. Baseline | Run the existing T10 sparse-mass and cuDSS tests. Bring over the isolated consistent-mass correction and its reference-element test from `ee61a44`. Use this same mass for every contact-on/off comparison. | The reference T10 mass is positive definite, rigid translation has the expected total mass, and both existing test targets pass. |
+| 1. Toolkit in isolation | Reuse the pinned CPU Toolkit 1.6.1 build and edge-order fix from `5b322bc`. Build a movable triangle above a fixed triangle. | Outside the activation distance the barrier is zero. Inside it the normal reaction is repulsive. A swept crossing is rejected. The earlier nearly parallel triangle regression passes. |
+| 2. T10 surface mapping | Reuse the extractor's global node IDs to gather surface positions and scatter Toolkit derivatives. Hold plate vertices fixed. | At a smooth, active contact, finite-difference the energy and then the gradient in FE coordinates. Compare with the raw gradient and Hessian. Fixed plate coordinates add no solver unknowns. |
+| 3. Newton assembly | Add an optional contact input to the existing solver. For its velocity unknown, add the mapped gradient to the residual and the mapped Hessian times the timestep to the Newton matrix. Use the existing six-element cube against the interior of one large fixed triangle, with self-contact off. Only moving vertex–fixed face contacts are active, so the dynamic contact blocks fit the existing FE graph. | At two timestep sizes, compare the raw contact tangent applied to a direction with the finite difference of the contact residual. With contact disabled or out of range, recover the corrected FE baseline to solver tolerance. |
+| 4. Line-search energy | For the first case use undamped SVK, constant loads and fixed or linear constraints. Evaluate the matching incremental potential with the same elastic quadrature and augmented-Lagrangian scaling used by the residual. Reuse the current Newton direction if it gives descent. | Finite-difference the scalar objective along a trial velocity direction and compare with the assembled residual dotted into that direction. Reject a non-descent direction explicitly. |
+| 5. Safe step and rollback | Reuse the line-search loop with CCD capping and energy backtracking. Start from a feasible iterate. Check the physical segment from old to new state for crossing and sampled material inversion before committing. | A crossing trial is shortened. A separated motion succeeds. A deliberately exhausted solve restores positions, velocities and multipliers, and can be retried from the same state. |
+| 6. Block-on-plate acceptance | Run the six-element cube under a known normal load, starting outside the activation band. | Zero initial contact force, no swept crossing and positive sampled Jacobians. At settled equilibrium the total plate reaction balances the applied load within the proposed 1% tolerance. Record force balance and minimum gap. |
+| 7. Two deformable bodies | Add the contact blocks between separate bodies to the existing sparse matrix. Refresh cuDSS symbolic analysis when the stored row/column pattern changes. | Start separated, activate contact, and separate again. Check the cross-body tangent by finite differences, equal and opposite contact reactions, and momentum balance without external load. |
+
+The cube in `data/meshes/T10/cube.1.{node,ele}` has 27 nodes and six T10 elements. Place the plate edges outside the test trajectory. The collision check applies to the triangulated boundary. The material check covers sampled points in the volume.
+
+## Code boundaries
+
+- `lib_utils/surface_trimesh_extract.cc` already triangulates a T10 face using its corner and midside nodes.
+- `lib_src/solvers/SyncedNewton.cu` owns the velocity residual, sparse assembly, line search and step commitment. Keep the current behavior when the contact module is absent.
+- Prefer Toolkit's assembled derivatives and existing Eigen/CSR utilities. Keep the exact gradient for residuals. If a projected Hessian is used for a descent direction, compare finite differences against the **raw** Hessian.
+- Reuse the two prerequisite changes and selected tests from `gnsh/ipc-implementation`. Add only the normal contact adapter and the changes needed by the existing solver. Measure the handwritten diff separately from the dependency lockfile and reused code.
+
+References include the [IPC Toolkit simulation guide](https://ipctk.xyz/tutorials/simulation.html), [tagged CCD interface](https://github.com/ipc-sim/ipc-toolkit/blob/v1.6.1/src/ipc/ipc.hpp), and the [high-order FE collision-proxy formulation](https://zferg.us/research/high-order-ipc/).
