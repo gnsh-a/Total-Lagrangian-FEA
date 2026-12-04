@@ -105,6 +105,25 @@ The retried and fresh solves used the same tolerances and loads. Their final pos
 
 All 22 GoogleTest cases in the six Phase 3 targets passed. The ten Newton cases also passed on three additional runs with the same build and `--runs_per_test=3 --nocache_test_results --local_test_jobs=1`.
 
+## Phase 6 verification
+
+The six-element T10 cube (1 m on each side, 1000 kg) started at rest 0.12 m above a horizontal fixed triangle. Applying a uniform vertical acceleration of −0.1 m/s² through the consistent mass matrix gave a constant total load of −100 N. The test used undamped SVK, a fixed backward Euler timestep of 0.25 s, a 0.10 m activation distance, and the fixture's physical barrier stiffness of 100 Pa. The reported reaction is the upward force on the block, computed by summing the negative vertical barrier gradient over its nodes.
+
+| Check | Measured result |
+|---|---|
+| Free approach | Zero initial contact force. The first-step gap matched the free backward Euler prediction of 0.11375 m. The first positive reaction occurred on step 3 (0.75 s). |
+| Feasibility | All 66 accepted physical sweeps passed CCD. The minimum signed gap was 0.0466311 m. The smallest endpoint deformation-gradient determinant across all 30 material quadrature points and all steps was 0.995214. The solver also checked intermediate determinants as in Phase 5. |
+| Settling | Steps 57–66 satisfied both acceptance thresholds consecutively. The worst force-balance error in that window was 0.13309% (limit 1%). The highest nodal speed in the window was 7.845e-5 m/s (limit 1e-4 m/s). |
+| Final state at 16.5 s | Upward reaction 99.98186 N, force-balance error 0.01814%, maximum nodal speed 2.422e-5 m/s. |
+
+All 23 GoogleTest cases passed across the six Phase 3 targets with test-result caching disabled. To reproduce just the acceptance case, run
+
+```sh
+bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
+  --nocache_test_results --test_output=errors \
+  --test_filter=IpcNewton.LoadedBlockSettlesOnFixedPlate //lib_utest:utest_t10_ipc_newton
+```
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.

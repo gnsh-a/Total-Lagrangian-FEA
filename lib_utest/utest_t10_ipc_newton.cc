@@ -2,6 +2,7 @@
 
 #include <ipc/collisions/normal/normal_collisions.hpp>
 #include <ipc/potentials/barrier_potential.hpp>
+#include <limits>
 
 #include "lib_src/collision/T10IpcSurface.h"
 #include "lib_src/solvers/SyncedNewton.cuh"
@@ -540,6 +541,113 @@ TEST_F(IpcNewton, FailedConstrainedStepRestoresStateAndCanBeRetried) {
       "retry_position_difference",
       (testing::Message() << (retried.positions - fresh.positions).norm())
           .GetString());
+}
+
+TEST_F(IpcNewton, LoadedBlockSettlesOnFixedPlate) {
+  constexpr double initial_gap = .12, weight = 100., h = .25;
+  constexpr int max_steps = 200, required_settled_steps = 10;
+  plate.col(2).setConstant(rest.col(2).minCoeff() - initial_gap);
+  T10IpcContact contact(surface, rest, plate, dhat, stiffness);
+  ASSERT_TRUE(contact.Evaluate(rest, nullptr).isZero(0.));
+
+  GPU_FEAT10_Data data(manager.GetAllElements().rows(), rest.rows());
+  Initialize(data);
+  std::vector<int> rows, columns;
+  std::vector<double> mass;
+  data.RetrieveMassCSRToCPU(rows, columns, mass);
+  // Apply a uniform -0.1 m/s² body acceleration to the 1000 kg cube.
+  Eigen::VectorXd load = zero;
+  for (int node = 0; node < rest.rows(); ++node) {
+    for (int k = rows[node]; k < rows[node + 1]; ++k)
+      load[3 * node + 2] -= .1 * mass[k];
+  }
+  ASSERT_NEAR(load.sum(), -weight, 1e-10);
+  data.SetExternalForce(load);
+
+  SyncedNewtonSolver solver(&data, 0);
+  SyncedNewtonParams p{1e-7, 0., 1e-8, 1., 1, 30, h, true};
+  solver.Setup();
+  solver.SetParameters(&p);
+  solver.SetInitialVelocity(zero);
+  solver.SetT10Contact(&contact);
+
+  Eigen::MatrixXd previous = rest;
+  double min_gap = initial_gap, min_det_F = 1.;
+  double reaction = 0., speed = 0., window_max_speed = 0.,
+         window_max_error = 0.;
+  int first_active = 0, settled_steps = 0, steps = 0;
+  while (steps < max_steps && settled_steps < required_settled_steps) {
+    ++steps;
+    SCOPED_TRACE(testing::Message() << "timestep " << steps);
+    ASSERT_NO_THROW(solver.Solve());
+    const auto state = SyncedNewtonAssemblyTestAccess::State(solver);
+    ASSERT_TRUE(contact.CollisionFree(previous, state.positions));
+    previous = state.positions;
+
+    double gap = std::numeric_limits<double>::infinity();
+    for (int node : surface.global_node_ids)
+      gap = std::min(gap, state.positions(node, 2) - plate(0, 2));
+    ASSERT_GT(gap, 0.);
+    min_gap = std::min(min_gap, gap);
+
+    // Solve checks the entire sweep. Also inspect the final F at every
+    // material quadrature point independently of the solver's cubic check.
+    std::vector<std::vector<Eigen::MatrixXd>> gradients;
+    data.RetrieveDeformationGradientToCPU(gradients);
+    ASSERT_EQ(gradients.size(), 6u);
+    for (const auto& element : gradients) {
+      ASSERT_EQ(element.size(), static_cast<size_t>(Quadrature::N_QP_T10_5));
+      for (const auto& F : element) {
+        const double det = F.determinant();
+        ASSERT_GT(det, 0.);
+        min_det_F = std::min(min_det_F, det);
+      }
+    }
+
+    const Eigen::VectorXd gradient = contact.Evaluate(state.positions, nullptr);
+    reaction =
+        -Eigen::Map<const Eigen::Matrix3Xd>(gradient.data(), 3, rest.rows())
+             .row(2)
+             .sum();
+    speed = Eigen::Map<const Eigen::Matrix3Xd>(state.previous.data(), 3,
+                                               rest.rows())
+                .colwise()
+                .norm()
+                .maxCoeff();
+    if (steps == 1) {
+      EXPECT_NEAR(gap, initial_gap - .1 * h * h, 1e-10);
+      EXPECT_DOUBLE_EQ(reaction, 0.);
+    }
+    if (first_active == 0 && reaction > 0.) {
+      first_active = steps;
+      EXPECT_LT(gap, dhat);
+    }
+    const double error = std::abs(reaction - weight) / weight;
+    if (error <= .01 && speed < 1e-4) {
+      ++settled_steps;
+      window_max_error = std::max(window_max_error, error);
+      window_max_speed = std::max(window_max_speed, speed);
+    } else {
+      settled_steps    = 0;
+      window_max_error = window_max_speed = 0.;
+    }
+  }
+  data.Destroy();
+  EXPECT_GT(first_active, 1);
+  EXPECT_EQ(settled_steps, required_settled_steps)
+      << "after " << steps << " steps, reaction = " << reaction
+      << " N, max speed = " << speed << " m/s";
+  RecordProperty("first_active_step", first_active);
+  RecordProperty("final_step", steps);
+  auto record = [](const char* name, double value) {
+    RecordProperty(name, (testing::Message() << value).GetString());
+  };
+  record("minimum_signed_gap_m", min_gap);
+  record("minimum_endpoint_det_F", min_det_F);
+  record("final_reaction_N", reaction);
+  record("final_max_nodal_speed_m_s", speed);
+  record("settled_window_max_relative_force_error", window_max_error);
+  record("settled_window_max_nodal_speed_m_s", window_max_speed);
 }
 
 }  // namespace
