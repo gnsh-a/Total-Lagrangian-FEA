@@ -161,6 +161,16 @@ bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
 
 ## Phase 7C verification
 
+**Current decision.** Use an absolute Newton residual tolerance of `1e-5` for this two-cube example. The line-search experiment in `e10bc1c` moved the `1e-7` failure to later timesteps. The simpler solver already completed impact and separation at `1e-5`, so we restored `SyncedNewton.cu` to its `30ee66b` version. The `1e-7` case stays enabled to track the precision issue.
+
+After the revert, the six-target run passed 28 of 29 cases. At `1e-5` the cubes completed 217 steps, reached a minimum endpoint gap of 0.0260223 m and a peak contact force of 25.1600 N, and had a maximum relative momentum drift of 2.72e-16. The sole failure was the `1e-7` line search at step 39. Run the verified example by itself with
+
+```sh
+bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
+  --nocache_test_results --test_filter=IpcNewton.FreeCubesExchangeMomentumAndSeparate \
+  //lib_utest:utest_t10_ipc_newton
+```
+
 Two free 1000 kg cubes started 0.06 m apart. Each had a normal speed of 0.025 m/s toward the other and a common sideways speed of 0.01 m/s. The test used the Phase 7B orientation, a 0.05 m activation distance, a 100 Pa barrier, a fixed 0.01 s timestep, zero applied load, and zero constraints. Initial positions and velocities were set once. Two cases used identical physics and acceptance checks with different absolute Newton residual tolerances.
 
 | Measurement | Completed trajectory, Newton tolerance 1e-5 |
@@ -178,7 +188,7 @@ Each accepted physical sweep passed Toolkit CCD and the continuous material-dete
 
 **Tight-tolerance case remains open.** With an absolute Newton tolerance of 1e-7, step 39 exhausted the energy line search. The solver restored the positions to the last accepted state. Over its 38 accepted steps, the minimum endpoint gap was 0.0418713 m and the maximum relative momentum drift was 2.72e-16.
 
-A test-only diagnostic replay read the existing solver's energy, residual, and CCD bound. On step 39 a feasible full correction reduced the residual norm from 3.18e-6 to 2.22e-11. At a base potential of 1.27283, its directional slope was −1.08e-14, the evaluated potential change was +8.02e-14, and the current roundoff allowance was 9.04e-15. The energy comparison rejected that correction. The discrepancy is consistent with finite-precision evaluation near convergence. The individual energy term responsible has not been isolated.
+A test-only diagnostic replay read the existing solver's energy, residual, and CCD bound. On step 39 a feasible full correction reduced the residual norm from 3.18e-6 to 2.22e-11. At a base potential of 1.27283, its directional slope was −1.08e-14, the evaluated potential change was +8.02e-14, and the current roundoff allowance was 9.04e-15. The energy comparison rejected that correction. The discrepancy is consistent with finite-precision evaluation near convergence. The subsequent recheck experiment isolated the elastic contribution on this step.
 
 The six-target regression run passed all 27 earlier cases and the completed free trajectory. The tight-tolerance trajectory is enabled and was the sole failure (28 of 29 passed). This commit changes the test fixture and this record. Reproduce both tolerances with
 
@@ -188,11 +198,11 @@ bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
   '--test_filter=IpcNewton.FreeCubesExchangeMomentumAndSeparate*' //lib_utest:utest_t10_ipc_newton
 ```
 
-## Phase 7C line-search recheck
+## Phase 7C line-search experiment (reverted)
 
 At the original step 39 failure, the error in the evaluated elastic change was about 8.37e-14. An independent calculation using the nodal velocity increment gave a decrease of 5.39e-15 in the total velocity potential. The full correction reduced the residual to 2.22e-11.
 
-When the usual energy comparison rejects a feasible trial that reaches Newton's configured tolerance, the solver now checks Armijo again using the change in potential. It computes the SVK strain-energy increment from the nodal velocity correction, factors the kinetic and augmented-Lagrangian differences, includes external work, and takes the difference of Toolkit's endpoint barrier energies. The comments in `T10PotentialChange` derive the strain increment and explain the midpoint formula. The acceptance threshold is the original Armijo bound.
+Commit `e10bc1c` rechecked Armijo for feasible trials that reached Newton’s configured tolerance but failed the usual energy comparison. It computed the SVK strain-energy increment from the nodal velocity correction, factored the kinetic and augmented-Lagrangian differences, included external work, and used the difference of Toolkit’s endpoint barrier energies.
 
 The focused run at 1e-7 passed step 39 and accepted 178 steps before exhausting the search at step 179. The six-target run passed 28 of 29 cases. Its 1e-5 trajectory completed all 217 steps, and its 1e-7 case stopped at step 144. The uphill-direction, exhausted-search rollback, and swept-feasibility cases passed. The exact later failure step varies between runs.
 
