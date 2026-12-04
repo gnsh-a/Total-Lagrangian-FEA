@@ -208,6 +208,26 @@ The focused run at 1e-7 passed step 39 and accepted 178 steps before exhausting 
 
 A separate replay with an observer captured a rejection at step 69. One feasible full correction reduced the residual from 6.22e-7 to 2.38e-11. The independent SVK change agreed with elastic force work to about 2e-22. The scaled Toolkit barrier endpoint difference disagreed with the change estimated from its gradients by 3.18e-13. Combining the factored FE terms with the endpoint barrier difference gave approximately +3.18e-13. With the gradient-based barrier estimate, the total change was approximately -1.47e-16. This identifies the remaining precision issue on that trial. The two-body acceptance milestone at 1e-7 remains open.
 
+## Phase 8 standalone two-cube demo
+
+Run the Phase 7C collision from the IPC worktree with
+
+```sh
+bazel run -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 //lib_bin/collision_system:ipc_two_cubes
+```
+
+The example in `lib_bin/collision_system/ipc_two_cubes.cc` extracts the two T10 boundary meshes, passes them to `T10IpcContact`, and attaches the contact object with `solver.SetT10Contact(&contact)`. Each call to `solver.Solve()` advances both bodies by 0.01 s. The example uses the verified absolute Newton tolerance of `1e-5` and stops after five consecutive separating steps outside the activation distance with zero contact force.
+
+| Measurement | Standalone demo | Phase 7C regression |
+|---|---:|---:|
+| Accepted steps | 217 | 217 |
+| First and last contact steps | 20 and 212 | 20 and 212 |
+| Minimum endpoint gap (m) | 0.0260223 | 0.0260223 |
+| Peak contact force on upper cube (N) | 25.16004 | 25.16004 |
+| Maximum relative momentum drift (limit `1e-7`) | 2.72e-16 | 2.72e-16 |
+
+The demo and the regression both reached contact at 0.20 s and completed separation at 2.17 s. To save a run, execute `./scripts/run_ipc_two_cubes.sh` from the worktree root. It writes `build.log` and `run.log` under `output/logs/ipc_two_cubes/`.
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.

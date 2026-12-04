@@ -108,3 +108,19 @@ cc_binary(
         "@eigen//:eigen",
     ],
 )
+
+cc_binary(
+    name = "ipc_two_cubes",
+    srcs = ["ipc_two_cubes.cc"],
+    data = ["//:data_meshes"],
+    linkopts = ["-L/usr/local/cuda/lib64", "-lcudart", "-lcusparse", "-lcudss", "-lcublas"],
+    deps = [
+        "//lib_src/collision:t10_ipc_surface",
+        "//lib_src/elements:FEAT10Data",
+        "//lib_src/solvers:solvers_syncednewton",
+        "//lib_utils:mesh_manager",
+        "//lib_utils:surface_trimesh_extract",
+        "@eigen//:eigen",
+        "@ipc_toolkit//:toolkit",
+    ],
+)
