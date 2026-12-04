@@ -93,9 +93,9 @@ T10IpcContact::T10IpcContact(const ANCFCPUUtils::SurfaceTriMesh& surface,
   }
 }
 
-Eigen::VectorXd T10IpcContact::Evaluate(
-    const Eigen::MatrixXd& positions,
-    std::vector<ContactEntry>* hessian) const {
+Eigen::VectorXd T10IpcContact::Evaluate(const Eigen::MatrixXd& positions,
+                                        std::vector<ContactEntry>* hessian,
+                                        double* energy) const {
   if (positions.rows() != rest_.rows() || positions.cols() != 3 ||
       !positions.allFinite()) {
     throw std::invalid_argument("Invalid trial positions for T10 IPC contact");
@@ -108,6 +108,8 @@ Eigen::VectorXd T10IpcContact::Evaluate(
   pairs.build(mesh_, x, dhat_);
   const ipc::BarrierPotential barrier(dhat_, stiffness_,
                                       /*use_physical_barrier=*/true);
+  if (energy)
+    *energy = barrier(pairs, mesh_, x);
   if (hessian) {
     hessian->clear();
     const auto H = mesh_.to_full_dof(

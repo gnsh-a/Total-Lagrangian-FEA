@@ -18,6 +18,8 @@
 #include <thrust/device_vector.h>
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/transform_reduce.h>
 
 #include <algorithm>
 #include <chrono>
@@ -471,7 +473,7 @@ __global__ void assemble_sparse_hessian_t10_exact_dot_constraints(
 }
 
 template <typename ElementType>
-__device__ double solver_grad_L(int tid, ElementType *data,
+__device__ double inertial_residual(int tid, ElementType *data,
                                 SyncedNewtonSolver *d_solver) {
   double res = 0.0;
 
@@ -479,7 +481,6 @@ __device__ double solver_grad_L(int tid, ElementType *data,
   const int dof_i  = tid % 3;
 
   const double inv_dt = 1.0 / d_solver->solver_time_step();
-  const double dt     = d_solver->solver_time_step();
 
   // Cache pointers once
   const double *__restrict__ v_g    = d_solver->v_guess().data();
@@ -499,6 +500,52 @@ __device__ double solver_grad_L(int tid, ElementType *data,
     double v_diff  = v_g[tid_j] - v_p[tid_j];
     res += mass_ij * v_diff * inv_dt;
   }
+
+  return res;
+}
+
+// The derivative of this scalar with respect to velocity is solver_grad_L
+// plus the mapped IPC gradient. F and c belong to the same evaluated trial.
+struct T10PotentialTerm {
+  GPU_FEAT10_Data* data;
+  SyncedNewtonSolver* solver;
+  double barrier_energy;
+
+  __device__ double operator()(int i) const {
+    const double h = solver->solver_time_step();
+    double value = i == 0 ? barrier_energy / h : 0.;
+    if (i < 3 * solver->get_n_coef()) {
+      const double v = solver->v_guess()[i];
+      value += 0.5 * (v - solver->v_prev()[i]) * inertial_residual(i, data, solver)
+               - data->f_ext()[i] * v;
+    }
+    if (i < solver->gpu_n_constraints()) {
+      const double c = data->constraint()[i];
+      value += c * (solver->lambda_guess()[i] + 0.5 * (*solver->solver_rho()) * c);
+    }
+    constexpr int nq = Quadrature::N_QP_T10_5;
+    if (i < data->gpu_n_elem() * nq) {
+      const int element = i / nq, q = i % nq;
+      const auto mat = data->mesh_material(element);
+      if (data->material_model() != MATERIAL_MODEL_SVK ||
+          mat.eta_damp != 0. || mat.lambda_damp != 0.) {
+        return NAN;  // No undamped SVK potential for this material.
+      }
+      const Eigen::Matrix3d F = data->F(element, q);
+      const Eigen::Matrix3d E = 0.5 * (F.transpose() * F - Eigen::Matrix3d::Identity());
+      const double tr = E.trace();
+      const double psi = mat.mu * E.squaredNorm() + 0.5 * mat.lambda * tr * tr;
+      value += data->tet5pt_weights(q) * data->detJ_ref(element, q) * psi / h;
+    }
+    return value;
+  }
+};
+
+template <typename ElementType>
+__device__ double solver_grad_L(int tid, ElementType *data,
+                                SyncedNewtonSolver *d_solver) {
+  double res = inertial_residual(tid, data, d_solver);
+  const double dt = d_solver->solver_time_step();
 
   // Mechanical force contribution: - (-f_int + f_ext) = f_int - f_ext
   res -= (-data->f_int()(tid));  // Add f_int
@@ -671,6 +718,20 @@ double SyncedNewtonSolver::compute_l2_norm_cublas(double *d_vec, int n_dofs) {
   HANDLE_ERROR(cudaMemcpy(&h_norm, d_norm_temp_, sizeof(double),
                           cudaMemcpyDeviceToHost));
   return h_norm;
+}
+
+// d_g_ and direction are in the solver's node-major velocity coordinates.
+double SyncedNewtonSolver::RequireDescentSlope(const double* direction) const {
+  if (cublasDdot(cublas_handle_, 3 * n_coef_, d_g_, 1, direction, 1,
+                 d_norm_temp_) != CUBLAS_STATUS_SUCCESS) {
+    throw std::runtime_error("Could not evaluate the T10 Newton direction slope");
+  }
+  double slope;
+  HANDLE_ERROR(cudaMemcpy(&slope, d_norm_temp_, sizeof(slope), cudaMemcpyDeviceToHost));
+  if (!std::isfinite(slope) || slope >= 0.) {
+    throw std::runtime_error("T10 Newton direction is not a descent direction");
+  }
+  return slope;
 }
 
 void SyncedNewtonSolver::AnalyzeHessianSparsity() {
@@ -1160,6 +1221,7 @@ void SyncedNewtonSolver::AnalyzeHessianSparsity() {
 }
 
 void SyncedNewtonSolver::OneStepNewtonCuDSS() {
+  trial_potential_ = std::numeric_limits<double>::quiet_NaN();
   // CuDSS solve requires a pre-built sparse Hessian CSR pattern
   // (`d_csr_row_offsets_`, `d_csr_col_indices_`, and `h_nnz_`).
   // Lazily build the sparsity pattern on first use if needed.
@@ -1368,7 +1430,17 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
       h_data_->RetrievePositionToCPU(x, y, z);
       Eigen::MatrixXd positions(n_coef_, 3);
       positions << x, y, z;
-      const Eigen::VectorXd gradient = contact_->Evaluate(positions, tangent);
+      double barrier_energy = 0.;
+      const Eigen::VectorXd gradient = contact_->Evaluate(
+          positions, tangent, h_enable_line_search_ ? &barrier_energy : nullptr);
+      if (h_enable_line_search_) {
+        const int count = std::max({n_dofs, n_constraints_, n_beam_ * Quadrature::N_QP_T10_5});
+        const auto first = thrust::make_counting_iterator(0);
+        trial_potential_ = thrust::transform_reduce(
+            thrust::device, first, first + count,
+            T10PotentialTerm{static_cast<GPU_FEAT10_Data*>(d_data_), d_newton_solver_, barrier_energy},
+            0., thrust::plus<double>());
+      }
       if (gradient.size() != n_dofs || !gradient.allFinite())
         throw std::runtime_error("Invalid T10 contact gradient");
       if (!gradient.isZero(0.0)) {
@@ -1538,6 +1610,9 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
         CUDSS_OK(cudssExecute(cudss_handle_, CUDSS_PHASE_SOLVE, cudss_config_,
                               cudss_data_, dssA, dssX, dssB));
 
+        if (contact_) {
+          RequireDescentSlope(d_delta_v_);
+        }
         if (h_enable_line_search_) {
           if (!armijo_line_search(typed_data, norm_g)) {
             line_search_failed = true;

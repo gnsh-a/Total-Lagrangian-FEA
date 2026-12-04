@@ -22,7 +22,8 @@ class T10IpcContact final : public T10NewtonContact {
                 const Eigen::MatrixXd& rest, const Eigen::Matrix3d& plate,
                 double activation_distance, double stiffness);
   Eigen::VectorXd Evaluate(const Eigen::MatrixXd& positions,
-                           std::vector<ContactEntry>* hessian) const override;
+                           std::vector<ContactEntry>* hessian,
+                           double* energy = nullptr) const override;
 
  private:
   Eigen::MatrixXd rest_;

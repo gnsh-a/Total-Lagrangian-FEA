@@ -67,6 +67,27 @@ bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
   //lib_utest:utest_t10_mass_positive //lib_utest:utest_sparse_mass
 ```
 
+## Phase 4 verification
+
+For the undamped SVK T10 problem, let `h` be the timestep, `v_n` the previous velocity, and `x = x_n + h v`. The potential, up to a velocity-independent constant, is
+
+```text
+Φ(v) = (v − v_n)ᵀ M (v − v_n)/(2h)
+     + (U_SVK(x) + B_IPC(x))/h − f_extᵀ v
+     + λᵀ c(x) + (ρ/2) ‖c(x)‖².
+```
+
+The calculation uses the residual's consistent mass, the deformation gradient and reference volume weight from each of its five elastic quadrature points, the same IPC contact set, and the evaluated constraint rows. With IPC and line search enabled, `LastT10TrialPotential()` returns the value at the most recently evaluated trial, using the multipliers at that evaluation. The solver checks the slope of each IPC Newton direction before applying it. Phase 5 will use the potential for step acceptance and add continuous collision detection.
+
+On the six-element cube with a constant load, 16 directional finite differences covered active and inactive contact, free and fixed-node cases, two velocity directions, and two timesteps. One direction moved only an active midside coordinate. The previous velocity and multipliers stayed fixed between probes. The constrained case also independently checked the multiplier and penalty energies.
+
+| Timestep | Worst absolute slope error divided by max(1, absolute residual slope) |
+|---|---:|
+| 0.002 | 3.89e-10 |
+| 0.005 | 3.26e-10 |
+
+The tolerance was 1e-7. The descent check rejected the assembled nonzero residual used as an uphill direction, and the test verified the trial velocity was unchanged. All 17 GoogleTest cases passed across the six targets on the RTX 3070 Ti. Reproduce with the Bazel command in Phase 3.
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.

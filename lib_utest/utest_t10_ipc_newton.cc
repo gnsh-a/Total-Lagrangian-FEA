@@ -13,10 +13,34 @@ struct NewtonResult {
   double final_residual_norm;
 };
 
+struct TrialSample {
+  double potential;
+  Eigen::VectorXd residual;
+};
+
 // Inspect the actual cuDSS right-hand side and upper-triangle CSR storage.
 // The assembly tests force one Newton iteration so the linearization point is
 // known.
 struct SyncedNewtonAssemblyTestAccess {
+  static void SetMultiplier(SyncedNewtonSolver& solver,
+                            const Eigen::Vector3d& lambda) {
+    HANDLE_ERROR(cudaMemcpy(solver.d_lambda_guess_, lambda.data(),
+                            3 * sizeof(double), cudaMemcpyHostToDevice));
+  }
+
+  static TrialSample ReadTrial(const SyncedNewtonSolver& solver) {
+    Eigen::VectorXd residual(3 * solver.n_coef_);
+    HANDLE_ERROR(cudaMemcpy(residual.data(), solver.d_g_,
+                            residual.size() * sizeof(double),
+                            cudaMemcpyDeviceToHost));
+    return {solver.LastT10TrialPotential(), residual};
+  }
+
+  static void CheckUphill(const SyncedNewtonSolver& solver) {
+    // The assembled g itself is an uphill direction when g != 0.
+    EXPECT_THROW(solver.RequireDescentSlope(solver.d_g_), std::runtime_error);
+  }
+
   static NewtonResult Read(const SyncedNewtonSolver& solver) {
     const int n = 3 * solver.n_coef_, nnz = solver.h_nnz_;
     Eigen::VectorXi rows(n + 1), cols(nnz);
@@ -64,12 +88,11 @@ class IpcNewton : public testing::Test {
     zero = Eigen::VectorXd::Zero(3 * rest.rows());
   }
 
-  NewtonResult Run(const T10NewtonContact* contact, double h,
-                   const Eigen::VectorXd& velocity, int iterations = 1,
-                   bool line_search = false) {
+  void Initialize(GPU_FEAT10_Data& data, bool fixed = false) {
     const auto& elements = manager.GetAllElements();
-    GPU_FEAT10_Data data(elements.rows(), rest.rows());
     data.Initialize();
+    if (fixed)
+      data.SetNodalFixed(Eigen::VectorXi::Constant(1, 9));
     Eigen::VectorXd load = zero;
     load[2]              = -1.;
     data.SetExternalForce(load);
@@ -79,6 +102,13 @@ class IpcNewton : public testing::Test {
     data.ApplyMaterial(SolidMaterialProperties::SVK(2e4, .3, 1000., 0., 0.));
     data.CalcDnDuPre();
     data.CalcMassMatrix();
+  }
+
+  NewtonResult Run(const T10NewtonContact* contact, double h,
+                   const Eigen::VectorXd& velocity, int iterations = 1,
+                   bool line_search = false) {
+    GPU_FEAT10_Data data(manager.GetAllElements().rows(), rest.rows());
+    Initialize(data);
     SyncedNewtonSolver solver(&data, 0);
     SyncedNewtonParams p{1e-8, 0., 1e-8, 1., 1, iterations, h, line_search};
     solver.Setup();
@@ -95,6 +125,42 @@ class IpcNewton : public testing::Test {
     return result;
   }
 
+  TrialSample Sample(const T10NewtonContact& contact, double h,
+                     const Eigen::VectorXd& previous,
+                     const Eigen::VectorXd& trial, bool fixed,
+                     bool check_uphill = false) {
+    GPU_FEAT10_Data data(manager.GetAllElements().rows(), rest.rows());
+    Initialize(data, fixed);
+    SyncedNewtonSolver solver(&data, data.get_n_constraint());
+    // Exit at the first evaluated state, before a Newton step changes the
+    // trial.
+    SyncedNewtonParams p{1e30, 0., 1e-8, penalty, 1, 1, h, true};
+    solver.Setup();
+    solver.SetParameters(&p);
+    solver.SetInitialVelocity(previous);
+    HANDLE_ERROR(cudaMemcpy(solver.GetVelocityGuessDevicePtr(), trial.data(),
+                            trial.size() * sizeof(double),
+                            cudaMemcpyHostToDevice));
+    if (fixed)
+      SyncedNewtonAssemblyTestAccess::SetMultiplier(solver, multiplier);
+    solver.SetT10Contact(&contact);
+    solver.Solve();
+    auto sample = SyncedNewtonAssemblyTestAccess::ReadTrial(solver);
+    if (check_uphill) {
+      EXPECT_GT(sample.residual.norm(), 0.);
+      SyncedNewtonAssemblyTestAccess::CheckUphill(solver);
+      Eigen::VectorXd unchanged(trial.size());
+      HANDLE_ERROR(
+          cudaMemcpy(unchanged.data(), solver.GetVelocityGuessDevicePtr(),
+                     trial.size() * sizeof(double), cudaMemcpyDeviceToHost));
+      EXPECT_EQ(unchanged, trial);
+    }
+    data.Destroy();
+    return sample;
+  }
+
+  const Eigen::Vector3d multiplier{17., -31., 65.};
+  static constexpr double penalty = 2e5;
   ANCFCPUUtils::MeshManager manager;
   ANCFCPUUtils::SurfaceTriMesh surface;
   Eigen::MatrixXd rest;
@@ -177,4 +243,56 @@ TEST_F(IpcNewton, ActiveContactConvergesWithLineSearch) {
       "final_residual_norm",
       (testing::Message() << result.final_residual_norm).GetString());
 }
+TEST_F(IpcNewton, IncrementalPotentialHasAssembledVelocityGradient) {
+  T10IpcContact active(surface, rest, plate, dhat, stiffness);
+  T10IpcContact inactive(surface, rest, far_plate, dhat, stiffness);
+  const Eigen::VectorXd v  = Eigen::VectorXd::LinSpaced(zero.size(), -.4, .5);
+  Eigen::VectorXd previous = v;
+  previous.array() += .004;
+  Eigen::VectorXd d = Eigen::VectorXd::LinSpaced(zero.size(), .3, -.7);
+  d[2]              = 1.;  // perturb the coordinate carrying the external load
+  d[3 * 9 + 2]      = -.8;
+  Eigen::VectorXd midside = zero;
+  midside[3 * 9 + 2]      = 1.;
+  const double eps        = 1e-5;
+  for (double h : {.002, .005}) {
+    double worst = 0.;
+    for (const auto* contact : {&inactive, &active}) {
+      const auto free         = Sample(*contact, h, previous, v, false);
+      const auto fixed        = Sample(*contact, h, previous, v, true);
+      const Eigen::Vector3d c = h * v.segment<3>(3 * 9);
+      EXPECT_NEAR(fixed.potential - free.potential,
+                  multiplier.dot(c) + .5 * penalty * c.squaredNorm(), 1e-9);
+      for (bool constrained : {false, true}) {
+        const auto& base = constrained ? fixed : free;
+        for (const auto* direction : {&d, &midside}) {
+          SCOPED_TRACE(testing::Message()
+                       << "h=" << h << " active=" << (contact == &active)
+                       << " constrained=" << constrained
+                       << " midside=" << (direction == &midside));
+          const double plus =
+              Sample(*contact, h, previous, v + eps * *direction, constrained)
+                  .potential;
+          const double minus =
+              Sample(*contact, h, previous, v - eps * *direction, constrained)
+                  .potential;
+          const double fd    = (plus - minus) / (2 * eps);
+          const double slope = base.residual.dot(*direction);
+          const double error =
+              std::abs(fd - slope) / std::max(1., std::abs(slope));
+          EXPECT_LT(error, 1e-7);
+          worst = std::max(worst, error);
+        }
+      }
+    }
+    RecordProperty(h == .002 ? "h002_max_slope_error" : "h005_max_slope_error",
+                   (testing::Message() << worst).GetString());
+  }
+}
+
+TEST_F(IpcNewton, RejectsUphillDirectionBeforeVelocityUpdate) {
+  T10IpcContact active(surface, rest, plate, dhat, stiffness);
+  Sample(active, .005, zero, zero, false, true);
+}
+
 }  // namespace

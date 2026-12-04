@@ -18,6 +18,7 @@
 #include <Eigen/Dense>
 
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 #include "lib_src/collision/T10NewtonContact.h"
@@ -389,6 +390,10 @@ class SyncedNewtonSolver : public SolverBase {
     contact_ = contact;
   }
 
+  // Velocity-space potential at the latest IPC line-search evaluation.
+  // NaN before evaluation or when the material is outside the undamped SVK model.
+  double LastT10TrialPotential() const { return trial_potential_; }
+
   void OneStepNewtonCuDSS();
 
   void Solve() override {
@@ -404,6 +409,10 @@ class SyncedNewtonSolver : public SolverBase {
 
  private:
   friend struct SyncedNewtonAssemblyTestAccess;
+  double RequireDescentSlope(const double* direction) const;
+  // Snapshot of the most recent T10 line-search state evaluation, before the
+  // step velocity or AL multipliers are promoted.
+  double trial_potential_ = std::numeric_limits<double>::quiet_NaN();
   const tlfea::contact::T10NewtonContact* contact_ = nullptr;  // host only
   ElementBase *h_data_;
   ElementType type_;
