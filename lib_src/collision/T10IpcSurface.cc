@@ -13,46 +13,58 @@
 
 namespace tlfea::contact {
 
-ipc::CollisionMesh MakeT10ContactMesh(
-    const ANCFCPUUtils::SurfaceTriMesh& surface, int num_fe_nodes,
-    const Eigen::Matrix3d& fixed_triangle) {
+namespace {
+using ANCFCPUUtils::SurfaceTriMesh;
+
+ipc::CollisionMesh BuildContactMesh(const SurfaceTriMesh& first,
+                                    const SurfaceTriMesh& second,
+                                    int num_fe_nodes, bool fixed_second) {
   static_assert(ipc::VERTEX_DERIVATIVE_LAYOUT == Eigen::RowMajor,
                 "TL-FEA stores the three DOFs of each node consecutively");
-  if (surface.vertices.empty() || surface.triangles.empty() ||
-      !surface.ancf_node_ids.empty() ||
-      surface.global_node_ids.size() != surface.vertices.size()) {
-    throw std::invalid_argument("Expected a T10 surface with global node IDs");
-  }
+  const auto num_vertices = first.vertices.size() + second.vertices.size();
+  const auto num_faces    = first.triangles.size() + second.triangles.size();
   if (num_fe_nodes <= 0 || num_fe_nodes > INT_MAX / 3 ||
-      surface.vertices.size() > INT_MAX / 3 - 3 ||
-      surface.triangles.size() > INT_MAX / 3 - 1) {
+      num_vertices > INT_MAX / 3 || num_faces > INT_MAX / 3) {
     throw std::invalid_argument("Invalid T10 contact mesh size");
   }
-  const int moving = static_cast<int>(surface.vertices.size());
-  Eigen::MatrixXd rest(moving + 3, 3);
-  Eigen::SparseMatrix<double> map(moving + 3, num_fe_nodes);
+  Eigen::MatrixXd rest(num_vertices, 3);
+  Eigen::MatrixXi faces(num_faces, 3);
+  Eigen::SparseMatrix<double> map(num_vertices, num_fe_nodes);
   std::vector<Eigen::Triplet<double>> entries;
-  entries.reserve(moving);
-  for (int i = 0; i < moving; ++i) {
-    const int id = surface.global_node_ids[i];
-    if (id < 0 || id >= num_fe_nodes) {
-      throw std::invalid_argument("T10 surface node ID outside the FE mesh");
+  entries.reserve(num_vertices);
+  std::set<int> mapped_ids;
+  auto append = [&](const SurfaceTriMesh& surface, int vertex_offset,
+                    int face_offset, bool fixed) {
+    const int n = static_cast<int>(surface.vertices.size());
+    if (n == 0 || surface.triangles.empty() || !surface.ancf_node_ids.empty() ||
+        (!fixed && surface.global_node_ids.size() != surface.vertices.size())) {
+      throw std::invalid_argument(
+          "Expected a T10 surface with global node IDs");
     }
-    rest.row(i) = surface.vertices[i].transpose();
-    entries.emplace_back(i, id, 1.0);
-  }
-  rest.bottomRows<3>() = fixed_triangle;
-  map.setFromTriplets(entries.begin(), entries.end());  // Plate rows stay zero.
-
-  Eigen::MatrixXi faces(surface.triangles.size() + 1, 3);
-  for (int f = 0; f < faces.rows() - 1; ++f) {
-    const auto& tri = surface.triangles[f];
-    if (tri.minCoeff() < 0 || tri.maxCoeff() >= moving) {
-      throw std::invalid_argument("T10 triangle references a missing vertex");
+    for (int i = 0; i < n; ++i) {
+      rest.row(vertex_offset + i) = surface.vertices[i].transpose();
+      if (fixed)
+        continue;  // Keep the fixed triangle's displacement rows zero.
+      const int id = surface.global_node_ids[i];
+      if (id < 0 || id >= num_fe_nodes)
+        throw std::invalid_argument("T10 surface node ID outside the FE mesh");
+      if (!fixed_second && !mapped_ids.insert(id).second)
+        throw std::invalid_argument(
+            "Two T10 bodies require distinct global surface node IDs");
+      entries.emplace_back(vertex_offset + i, id, 1.);
     }
-    faces.row(f) = tri.transpose();
-  }
-  faces.bottomRows<1>() << moving, moving + 1, moving + 2;
+    for (size_t f = 0; f < surface.triangles.size(); ++f) {
+      const auto& tri = surface.triangles[f];
+      if (tri.minCoeff() < 0 || tri.maxCoeff() >= n)
+        throw std::invalid_argument("T10 triangle references a missing vertex");
+      faces.row(face_offset + f) =
+          (tri.array() + vertex_offset).matrix().transpose();
+    }
+  };
+  const int first_vertices = static_cast<int>(first.vertices.size());
+  append(first, 0, 0, false);
+  append(second, first_vertices, first.triangles.size(), fixed_second);
+  map.setFromTriplets(entries.begin(), entries.end());
 
   std::set<std::pair<int, int>> unique_edges;
   for (int f = 0; f < faces.rows(); ++f) {
@@ -73,10 +85,28 @@ ipc::CollisionMesh MakeT10ContactMesh(
     edges.row(row++) << a, b;
   }
   ipc::CollisionMesh mesh(rest, edges, faces, map);
-  mesh.can_collide = [moving](ipc::index_t a, ipc::index_t b) {
-    return (a < moving) != (b < moving);
+  mesh.can_collide = [first_vertices](ipc::index_t a, ipc::index_t b) {
+    return (a < first_vertices) != (b < first_vertices);
   };
   return mesh;
+}
+
+}  // namespace
+
+ipc::CollisionMesh MakeT10ContactMesh(const SurfaceTriMesh& surface,
+                                      int num_fe_nodes,
+                                      const Eigen::Matrix3d& fixed_triangle) {
+  SurfaceTriMesh plate;
+  for (int i = 0; i < 3; ++i)
+    plate.vertices.push_back(fixed_triangle.row(i).transpose());
+  plate.triangles.emplace_back(0, 1, 2);
+  return BuildContactMesh(surface, plate, num_fe_nodes, true);
+}
+
+ipc::CollisionMesh MakeT10ContactMesh(const SurfaceTriMesh& first,
+                                      int num_fe_nodes,
+                                      const SurfaceTriMesh& second) {
+  return BuildContactMesh(first, second, num_fe_nodes, false);
 }
 
 T10IpcContact::T10IpcContact(const ANCFCPUUtils::SurfaceTriMesh& surface,
@@ -87,7 +117,22 @@ T10IpcContact::T10IpcContact(const ANCFCPUUtils::SurfaceTriMesh& surface,
       mesh_(MakeT10ContactMesh(surface, rest.rows(), plate)),
       dhat_(activation_distance),
       stiffness_(stiffness) {
-  if (rest.cols() != 3 || !rest.allFinite() || !std::isfinite(dhat_) ||
+  ValidateParameters();
+}
+
+T10IpcContact::T10IpcContact(const SurfaceTriMesh& first,
+                             const Eigen::MatrixXd& rest,
+                             const SurfaceTriMesh& second,
+                             double activation_distance, double stiffness)
+    : rest_(rest),
+      mesh_(MakeT10ContactMesh(first, rest.rows(), second)),
+      dhat_(activation_distance),
+      stiffness_(stiffness) {
+  ValidateParameters();
+}
+
+void T10IpcContact::ValidateParameters() const {
+  if (rest_.cols() != 3 || !rest_.allFinite() || !std::isfinite(dhat_) ||
       dhat_ <= 0 || !std::isfinite(stiffness_) || stiffness_ <= 0) {
     throw std::invalid_argument(
         "Invalid T10 IPC reference positions or barrier parameters");

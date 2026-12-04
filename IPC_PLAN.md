@@ -124,6 +124,20 @@ bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
   --test_filter=IpcNewton.LoadedBlockSettlesOnFixedPlate //lib_utest:utest_t10_ipc_newton
 ```
 
+## Phase 7A verification
+
+The CPU adapter accepts two extracted T10 surfaces that share one global FE node array. Both surfaces contribute displacement-map rows. The collision filter admits only pairs from different bodies. The fixed-triangle overload and the two-body overload use the same barrier energy, gradient, raw Hessian and CCD routines.
+
+The test loaded two copies of the six-element cube into one mesh manager (54 FE nodes, 52 boundary vertices). The upper cube was rotated so that its lowest corner approached the interior of a lower-cube triangle. Distinct displacements at every FE node verified the gather on both boundaries. The activation distance was 0.05 m and the physical barrier stiffness was 100 Pa.
+
+| Check | Measured result |
+|---|---|
+| Normal reactions | At the initial 0.16 m gap, the FE contact gradient was zero. At a 0.025 m gap, the vertical forces were −27.0590 N on the lower cube and +27.0590 N on the upper cube. The relative norm of the summed force vectors was zero in this run (limit 1e-10). |
+| Cross-body Hessian | Centered differences of the lower cube's gradient in all 81 upper-cube coordinates, with 1e-6 m perturbations, agreed with the raw 81 × 81 cross block to a relative Frobenius error of 3.29e-10 (limit 1e-6). The opposite cross block matched its transpose. |
+| Two-body CCD | Moving either cube alone by 0.10 m toward the other was clear. Moving both crossed at a step fraction of 0.8. Toolkit rejected the full sweep and returned a bound of 0.799500. |
+
+All 26 GoogleTest cases in the six Phase 3 targets passed with test-result caching disabled. The two-body cases exercise the CPU contact adapter. Phase 7B adds the cross-body entries to the GPU Newton matrix.
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.
@@ -137,7 +151,9 @@ Each row is one reviewable change. Its check should pass before building the nex
 | 4. Line-search energy | For the first case use undamped SVK, constant loads and fixed or linear constraints. Evaluate the matching incremental potential with the same elastic quadrature and augmented-Lagrangian scaling used by the residual. Reuse the current Newton direction if it gives descent. | Finite-difference the scalar objective along a trial velocity direction and compare with the assembled residual dotted into that direction. Reject a non-descent direction explicitly. |
 | 5. Safe step and rollback | Reuse the line-search loop with CCD capping and energy backtracking. Start from a feasible iterate. Check the physical segment from old to new state for crossing and sampled material inversion before committing. | A crossing trial is shortened. A separated motion succeeds. A deliberately exhausted solve restores positions, velocities and multipliers, and can be retried from the same state. |
 | 6. Block-on-plate acceptance | Run the six-element cube under a known normal load, starting outside the activation band. | Zero initial contact force, no swept crossing and positive sampled Jacobians. At settled equilibrium the total plate reaction balances the applied load within the proposed 1% tolerance. Record force balance and minimum gap. |
-| 7. Two deformable bodies | Add the contact blocks between separate bodies to the existing sparse matrix. Refresh cuDSS symbolic analysis when the stored row/column pattern changes. | Start separated, activate contact, and separate again. Check the cross-body tangent by finite differences, equal and opposite contact reactions, and momentum balance without external load. |
+| 7A. Map two deformable bodies | Map both extracted surfaces to their global FE nodes. | Verify equal and opposite forces, the cross-body raw Hessian by finite differences, and CCD with both bodies moving. |
+| 7B. Grow the Newton matrix | Add missing active contact entries to the existing sparse pattern and refresh cuDSS symbolic analysis when that pattern grows. | Inspect the assembled cross block, trigger contact after the initial analysis, and verify reuse when the pattern stays the same. |
+| 7C. Two-body timestep acceptance | Use the existing Newton solve to advance two free bodies through approach, contact, and separation. | Check swept feasibility, equal and opposite contact reactions, and total linear momentum balance without external load. |
 
 The cube in `data/meshes/T10/cube.1.{node,ele}` has 27 nodes and six T10 elements. Place the plate edges outside the test trajectory. The collision check applies to the triangulated boundary. The material check covers sampled points in the volume.
 
