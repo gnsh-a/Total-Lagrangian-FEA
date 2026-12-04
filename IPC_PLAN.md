@@ -18,6 +18,20 @@ USE_BAZEL_VERSION=9.2.0 bazel test \
   //lib_utest:utest_t10_mass_positive
 ```
 
+## Phase 1 verification
+
+CPU IPC Toolkit 1.6.1 built with Bazel 9.3.1 using the dependency and edge-order patch from `f2f5a9a`. All three standalone GoogleTest cases passed.
+
+| Check | Measured result |
+|---|---|
+| Normal barrier between triangles | At gap 0.2 with activation distance 0.1, energy and force were zero. At gap 0.03 and stiffness 100, energy was 0.311566. The upper and lower normal forces were +12.734599 and −12.734599. |
+| Continuous collision detection | Moving from z = 0.2 to −0.2 hits the plate at step fraction 0.5. Toolkit returned a safe fraction of 0.499748 and rejected the full step. For motion to z = 0.15 it accepted the full step of 1.0. |
+| Nearly parallel patches | All 40 contact-set rebuilds produced 72 active stencils and reproduced the reference energy and gradient within tolerance. A central difference of the energy agreed with the gradient at the selected surface coordinate. |
+
+```sh
+bazel test -c opt //lib_utest:utest_ipc_toolkit --nocache_test_results --test_output=errors
+```
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.
