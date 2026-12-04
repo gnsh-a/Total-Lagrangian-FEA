@@ -159,6 +159,35 @@ bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
   --test_filter=IpcNewton.TwoBodyContactGrowsAndReusesNewtonPattern //lib_utest:utest_t10_ipc_newton
 ```
 
+## Phase 7C verification
+
+Two free 1000 kg cubes started 0.06 m apart. Each had a normal speed of 0.025 m/s toward the other and a common sideways speed of 0.01 m/s. The test used the Phase 7B orientation, a 0.05 m activation distance, a 100 Pa barrier, a fixed 0.01 s timestep, zero applied load, and zero constraints. Initial positions and velocities were set once. Two cases used identical physics and acceptance checks with different absolute Newton residual tolerances.
+
+| Measurement | Completed trajectory, Newton tolerance 1e-5 |
+|---|---:|
+| Steps with first and last nonzero contact force | 20 and 212 (0.20 s and 2.12 s) |
+| Consecutive separating steps with zero force | 213–217 |
+| Minimum triangulated surface gap at accepted endpoints | 0.0260223 m |
+| Final surface gap | 0.0523983 m |
+| Peak magnitude of contact force on the upper cube | 25.1600 N |
+| Worst relative imbalance of the two force vectors | 3.71e-16 (limit 1e-10) |
+| Worst relative total momentum drift | 2.09e-16 (limit 1e-7) |
+| Upward contact impulse and vertical momentum gained by the upper cube | 26.352309 N·s and 26.352307 kg·m/s |
+
+Each accepted physical sweep passed Toolkit CCD and the continuous material-determinant check at all five quadrature points in each of the twelve T10 elements. The test sums nodal momentum using the consistent mass matrix. The scale for relative drift is the sum of the two initial body momentum magnitudes. The net initial momentum was 20 kg·m/s sideways. Five force-free steps counted toward separation only while the measured surface gap increased outside the activation band.
+
+**Tight-tolerance case remains open.** With an absolute Newton tolerance of 1e-7, step 39 exhausted the energy line search. The solver restored the positions to the last accepted state. Over its 38 accepted steps, the minimum endpoint gap was 0.0418713 m and the maximum relative momentum drift was 2.72e-16.
+
+A test-only diagnostic replay read the existing solver's energy, residual, and CCD bound. On step 39 a feasible full correction reduced the residual norm from 3.18e-6 to 2.22e-11. At a base potential of 1.27283, its directional slope was −1.08e-14, the evaluated potential change was +8.02e-14, and the current roundoff allowance was 9.04e-15. The energy comparison rejected that correction. The discrepancy is consistent with finite-precision evaluation near convergence. The individual energy term responsible has not been isolated.
+
+The six-target regression run passed all 27 earlier cases and the completed free trajectory. The tight-tolerance trajectory is enabled and was the sole failure (28 of 29 passed). This commit changes the test fixture and this record. Reproduce both tolerances with
+
+```sh
+bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
+  --nocache_test_results --test_output=errors \
+  '--test_filter=IpcNewton.FreeCubesExchangeMomentumAndSeparate*' //lib_utest:utest_t10_ipc_newton
+```
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.

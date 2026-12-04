@@ -64,6 +64,11 @@ struct SyncedNewtonAssemblyTestAccess {
     solver.CheckT10PhysicalStep(start);
   }
 
+  static void CheckAcceptedSweep(const SyncedNewtonSolver& solver,
+                                 const Eigen::MatrixXd& start) {
+    solver.CheckT10PhysicalStep(start);
+  }
+
   static TrialSample ReadTrial(const SyncedNewtonSolver& solver) {
     Eigen::VectorXd residual(3 * solver.n_coef_);
     HANDLE_ERROR(cudaMemcpy(residual.data(), solver.d_g_,
@@ -139,6 +144,23 @@ class IpcNewton : public testing::Test {
     far_plate    = plate;
     far_plate.col(2).array() -= 1.;
     zero = Eigen::VectorXd::Zero(3 * rest.rows());
+  }
+
+  void AddTiltedUpperCube(double gap, ANCFCPUUtils::SurfaceTriMesh& upper) {
+    const int upper_id = manager.LoadMesh("data/meshes/T10/cube.1.node",
+                                          "data/meshes/T10/cube.1.ele");
+    ASSERT_GE(upper_id, 0);
+    Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+    pose.topLeftCorner<3, 3>() =
+        (Eigen::AngleAxisd(-.52, Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(.47, Eigen::Vector3d::UnitX()))
+            .toRotationMatrix();
+    pose.topRightCorner<3, 1>() << .31, .07, rest.col(2).maxCoeff() + gap;
+    manager.TransformMesh(upper_id, pose);
+    rest  = manager.GetAllNodes();
+    zero  = Eigen::VectorXd::Zero(3 * rest.rows());
+    upper = ANCFCPUUtils::ExtractSurfaceTriMesh(
+        rest, manager.GetAllElements(), manager.GetMeshInstance(upper_id));
   }
 
   void Initialize(GPU_FEAT10_Data& data, bool fixed = false) {
@@ -219,6 +241,8 @@ class IpcNewton : public testing::Test {
     data.Destroy();
     return sample;
   }
+
+  void CheckFreeCubeTrajectory(double newton_atol);
 
   const Eigen::Vector3d multiplier{17., -31., 65.};
   static constexpr double penalty = 2e5;
@@ -671,21 +695,9 @@ TEST_F(IpcNewton, LoadedBlockSettlesOnFixedPlate) {
 
 TEST_F(IpcNewton, TwoBodyContactGrowsAndReusesNewtonPattern) {
   const int lower_nodes = rest.rows();
-  const int upper_id    = manager.LoadMesh("data/meshes/T10/cube.1.node",
-                                           "data/meshes/T10/cube.1.ele");
-  ASSERT_GE(upper_id, 0);
-  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
-  pose.topLeftCorner<3, 3>() =
-      (Eigen::AngleAxisd(-.52, Eigen::Vector3d::UnitY()) *
-       Eigen::AngleAxisd(.47, Eigen::Vector3d::UnitX()))
-          .toRotationMatrix();
-  pose.topRightCorner<3, 1>() << .31, .07, rest.col(2).maxCoeff() + .16;
-  manager.TransformMesh(upper_id, pose);
-  rest                  = manager.GetAllNodes();
-  zero                  = Eigen::VectorXd::Zero(3 * rest.rows());
+  ANCFCPUUtils::SurfaceTriMesh upper;
+  ASSERT_NO_FATAL_FAILURE(AddTiltedUpperCube(.16, upper));
   const int upper_nodes = rest.rows() - lower_nodes;
-  const auto upper      = ANCFCPUUtils::ExtractSurfaceTriMesh(
-           rest, manager.GetAllElements(), manager.GetMeshInstance(upper_id));
   T10IpcContact contact(surface, rest, upper, .05, stiffness);
   Eigen::MatrixXd active = rest;
   active.col(2).head(lower_nodes).array() += .045;
@@ -795,6 +807,154 @@ TEST_F(IpcNewton, TwoBodyContactGrowsAndReusesNewtonPattern) {
   RecordProperty("worst_relative_linear_residual",
                  (testing::Message() << worst_linear_error).GetString());
   data.Destroy();
+}
+
+void IpcNewton::CheckFreeCubeTrajectory(double newton_atol) {
+  constexpr double initial_gap = .06, activation = .05, h = .01;
+  constexpr int max_steps = 600, required_clear_steps = 5;
+  const int lower_nodes = rest.rows();
+  ANCFCPUUtils::SurfaceTriMesh upper;
+  ASSERT_NO_FATAL_FAILURE(AddTiltedUpperCube(initial_gap, upper));
+  const int n = rest.rows(), upper_nodes = n - lower_nodes;
+  T10IpcContact contact(surface, rest, upper, activation, stiffness);
+  const auto mesh  = tlfea::contact::MakeT10ContactMesh(surface, n, upper);
+  auto surface_gap = [&](const Eigen::MatrixXd& positions) {
+    const auto x = mesh.displace_vertices(positions - rest);
+    ipc::NormalCollisions near;
+    // Include separated configurations on either side of the active interval.
+    near.build(mesh, x, 2. * initial_gap);
+    return std::sqrt(
+        near.compute_minimum_distance(mesh, x));  // Toolkit returns d².
+  };
+  double previous_gap = surface_gap(rest);
+  ASSERT_NEAR(previous_gap, initial_gap, 1e-12);
+  ASSERT_TRUE(contact.Evaluate(rest, nullptr).isZero(0.));
+
+  GPU_FEAT10_Data data(manager.GetAllElements().rows(), n);
+  Initialize(data);
+  data.SetExternalForce(zero);
+  ASSERT_EQ(data.get_n_constraint(), 0);
+  std::vector<int> rows, cols;
+  std::vector<double> values;
+  data.RetrieveMassCSRToCPU(rows, cols, values);
+  // Column b represents 1_b^T M, summed over the mass rows of body b.
+  Eigen::MatrixXd mass_weights = Eigen::MatrixXd::Zero(n, 2);
+  for (int r = 0; r < n; ++r) {
+    for (int k = rows[r]; k < rows[r + 1]; ++k)
+      mass_weights(cols[k], r < lower_nodes ? 0 : 1) += values[k];
+  }
+  using BodyMomenta = Eigen::Matrix<double, 3, 2>;
+  auto momenta      = [&](const Eigen::VectorXd& v) -> BodyMomenta {
+    return Eigen::Map<const Eigen::Matrix3Xd>(v.data(), 3, n) * mass_weights;
+  };
+  Eigen::VectorXd velocity = zero;
+  Eigen::Map<Eigen::Matrix3Xd> v0(velocity.data(), 3, n);
+  v0.row(0).setConstant(.01);
+  v0.row(2).head(lower_nodes).setConstant(.025);
+  v0.row(2).tail(upper_nodes).setConstant(-.025);
+  const BodyMomenta p0 = momenta(velocity);
+  ASSERT_LT((p0.col(0) - Eigen::Vector3d(10, 0, 25)).norm(), 1e-10);
+  ASSERT_LT((p0.col(1) - Eigen::Vector3d(10, 0, -25)).norm(), 1e-10);
+  const double momentum_scale = p0.colwise().norm().sum();
+
+  SyncedNewtonSolver solver(&data, 0);
+  SyncedNewtonParams params{newton_atol, 0., 1e-8, 1., 1, 30, h, true};
+  solver.Setup();
+  solver.SetParameters(&params);
+  solver.SetFixedSparsityPattern(true);
+  solver.SetInitialVelocity(velocity);
+  solver.SetT10Contact(&contact);
+  Eigen::MatrixXd previous              = rest;
+  Eigen::Vector3d upper_impulse         = Eigen::Vector3d::Zero();
+  Eigen::Vector3d upper_momentum_change = Eigen::Vector3d::Zero();
+  std::string failure;
+  double min_gap = initial_gap, peak_force = 0., max_imbalance = 0.,
+         max_drift  = 0.;
+  int first_contact = 0, last_contact = 0, clear_steps = 0, accepted_steps = 0;
+  for (int step = 1; step <= max_steps && clear_steps < required_clear_steps;
+       ++step) {
+    SCOPED_TRACE(testing::Message() << "timestep " << step);
+    try {
+      solver.Solve();
+    } catch (const std::runtime_error& error) {
+      const auto restored = SyncedNewtonAssemblyTestAccess::State(solver);
+      EXPECT_EQ(restored.positions, previous);
+      failure = error.what();
+      break;
+    }
+    accepted_steps   = step;
+    const auto state = SyncedNewtonAssemblyTestAccess::State(solver);
+    ASSERT_NO_THROW(
+        SyncedNewtonAssemblyTestAccess::CheckAcceptedSweep(solver, previous));
+    previous         = state.positions;
+    const double gap = surface_gap(state.positions);
+    ASSERT_TRUE(std::isfinite(gap));
+    ASSERT_GT(gap, 0.);
+    min_gap = std::min(min_gap, gap);
+
+    const BodyMomenta p   = momenta(state.previous);
+    upper_momentum_change = p.col(1) - p0.col(1);
+    const double drift    = (p - p0).rowwise().sum().norm() / momentum_scale;
+    ASSERT_LE(drift, 1e-7);
+    max_drift = std::max(max_drift, drift);
+
+    const Eigen::VectorXd gradient = contact.Evaluate(state.positions, nullptr);
+    if (!gradient.isZero(0.)) {
+      const Eigen::Map<const Eigen::Matrix3Xd> g(gradient.data(), 3, n);
+      const Eigen::Vector3d lower_force =
+          -g.leftCols(lower_nodes).rowwise().sum();
+      const Eigen::Vector3d upper_force =
+          -g.rightCols(upper_nodes).rowwise().sum();
+      ASSERT_GT(upper_force.z(), 0.);
+      upper_impulse += h * upper_force;
+      const double imbalance =
+          (lower_force + upper_force).norm() / upper_force.norm();
+      ASSERT_LE(imbalance, 1e-10);
+      max_imbalance = std::max(max_imbalance, imbalance);
+      peak_force    = std::max(peak_force, upper_force.norm());
+      if (first_contact == 0)
+        first_contact = step;
+      last_contact = step;
+      clear_steps  = 0;
+    } else if (last_contact > 0 && gap >= activation && gap > previous_gap) {
+      ++clear_steps;
+    } else {
+      clear_steps = 0;
+    }
+    previous_gap = gap;
+  }
+  data.Destroy();
+  RecordProperty("first_contact_step", first_contact);
+  RecordProperty("last_contact_step", last_contact);
+  RecordProperty("accepted_steps", accepted_steps);
+  auto record = [](const char* name, double value) {
+    RecordProperty(name, (testing::Message() << value).GetString());
+  };
+  record("newton_absolute_tolerance", newton_atol);
+  record("minimum_endpoint_gap_m", min_gap);
+  record("final_gap_m", previous_gap);
+  record("peak_contact_force_N", peak_force);
+  record("maximum_relative_force_imbalance", max_imbalance);
+  record("maximum_relative_momentum_drift", max_drift);
+  record("upper_vertical_impulse_N_s", upper_impulse.z());
+  record("upper_vertical_momentum_change_kg_m_s", upper_momentum_change.z());
+  ASSERT_TRUE(failure.empty())
+      << failure << " at timestep " << accepted_steps + 1;
+  EXPECT_GT(upper_momentum_change.z(), 0.);
+  EXPECT_LT((upper_impulse - upper_momentum_change).norm() / momentum_scale,
+            1e-7);
+  EXPECT_GT(first_contact, 1);
+  EXPECT_GT(peak_force, 0.);
+  EXPECT_LT(min_gap, activation);
+  EXPECT_EQ(clear_steps, required_clear_steps) << "final gap " << previous_gap;
+}
+
+TEST_F(IpcNewton, FreeCubesExchangeMomentumAndSeparate) {
+  CheckFreeCubeTrajectory(1e-5);
+}
+
+TEST_F(IpcNewton, FreeCubesExchangeMomentumAndSeparateAtTightTolerance) {
+  CheckFreeCubeTrajectory(1e-7);
 }
 
 }  // namespace
