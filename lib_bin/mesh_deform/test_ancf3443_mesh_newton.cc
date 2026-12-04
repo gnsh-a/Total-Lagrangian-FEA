@@ -58,6 +58,11 @@ struct Options {
   double load_fz          = 5e4;   // contact stiffness (N/m) per node
   double contact_fz_max = 2e4;  // clamp per-node force (N), <=0 disables clamp
 
+  double ramp_time       = 0.05;  // hub spin-up time (s)
+  double thickness_scale = 0.25;  // multiplies mesh shell thickness
+  double eta_damp        = kEtaDamp;
+  double lambda_damp     = kLambdaDamp;
+
   // Legacy flags kept for compatibility (ignored for ground-contact mode).
   bool load_per_node = true;
   double load_fx     = 0.0;
@@ -176,6 +181,13 @@ int main(int argc, char** argv) {
                 "contact stiffness K (N/m) per ring node");
   cli.AddDouble("contact_fz_max", opt.contact_fz_max,
                 "clamp per-node contact force (N); <=0 disables clamp");
+  cli.AddDouble("ramp_time", opt.ramp_time,
+                "hub spin-up time (s) to the target angular speed");
+  cli.AddDouble("thickness_scale", opt.thickness_scale,
+                "multiplier on the mesh shell thickness");
+  cli.AddDouble("eta_damp", opt.eta_damp, "Kelvin-Voigt damping eta (Pa*s)");
+  cli.AddDouble("lambda_damp", opt.lambda_damp,
+                "Kelvin-Voigt damping lambda (Pa*s)");
 
   // Legacy options (kept for backwards compatibility; ignored).
   cli.AddBool("load_per_node", opt.load_per_node,
@@ -200,6 +212,10 @@ int main(int argc, char** argv) {
   opt.load_below_z       = cli.GetDouble("load_below_z");
   opt.load_fz            = cli.GetDouble("load_fz");
   opt.contact_fz_max     = cli.GetDouble("contact_fz_max");
+  opt.ramp_time          = cli.GetDouble("ramp_time");
+  opt.thickness_scale    = cli.GetDouble("thickness_scale");
+  opt.eta_damp           = cli.GetDouble("eta_damp");
+  opt.lambda_damp        = cli.GetDouble("lambda_damp");
 
   opt.load_per_node = cli.GetBool("load_per_node");
   opt.load_fx       = cli.GetDouble("load_fx");
@@ -221,6 +237,10 @@ int main(int argc, char** argv) {
     std::cerr << "Invalid --dt (must be > 0): " << opt.dt << "\n";
     return 2;
   }
+  if (!(opt.ramp_time > 0.0) || !(opt.thickness_scale > 0.0)) {
+    std::cerr << "--ramp_time and --thickness_scale must be > 0\n";
+    return 2;
+  }
 
   ANCFCPUUtils::ANCF3443Mesh mesh;
   std::string err;
@@ -237,12 +257,15 @@ int main(int argc, char** argv) {
             << " nodes=" << mesh.n_nodes << " elements=" << mesh.n_elements
             << " coef=" << (4 * mesh.n_nodes)
             << " constraints(from mesh)=" << mesh.constraints.NumRows()
-            << " steps=" << opt.steps << " dt=" << opt.dt << std::endl;
+            << " steps=" << opt.steps << " dt=" << opt.dt
+            << " ramp_time=" << opt.ramp_time
+            << " thickness_scale=" << opt.thickness_scale
+            << " eta_damp=" << opt.eta_damp
+            << " lambda_damp=" << opt.lambda_damp << std::endl;
 
-  constexpr double kThicknessScale = 0.25;  // reduce thickness by 4x
   Eigen::VectorXd element_H_scaled = mesh.element_H;
   if (element_H_scaled.size() > 0) {
-    element_H_scaled *= kThicknessScale;
+    element_H_scaled *= opt.thickness_scale;
   }
 
   GPU_ANCF3443_Data data(mesh.n_nodes, mesh.n_elements);
@@ -258,7 +281,7 @@ int main(int argc, char** argv) {
              mesh.y12, mesh.z12, mesh.element_connectivity);
 
   data.SetDensity(kRho0);
-  data.SetDamping(kEtaDamp, kLambdaDamp);
+  data.SetDamping(opt.eta_damp, opt.lambda_damp);
   data.SetSVK(kE, kNu);
 
   const int n_coef = 4 * mesh.n_nodes;
@@ -339,9 +362,8 @@ int main(int argc, char** argv) {
   Eigen::VectorXd rhs_base = all_constraints.rhs;
   Eigen::VectorXd rhs      = rhs_base;
 
-  constexpr double kOmegaTarget   = 1.5 * 3.14159265358979323846;  // pi/2 rad/s
-  constexpr double kOmegaRampTime = 0.05;                          // seconds
-  double theta                    = 0.0;
+  constexpr double kOmegaTarget = 1.5 * 3.14159265358979323846;  // 45 rpm
+  double theta                  = 0.0;
 
   if (opt.write_vtu) {
     Eigen::VectorXd x12, y12, z12;
@@ -366,7 +388,7 @@ int main(int argc, char** argv) {
     // Prescribed hub rotation: update RHS for the hub fixed rows so that the
     // inner spoke nodes follow a ramped rotation about +Y.
     const double t_mid = (static_cast<double>(step) + 0.5) * opt.dt;
-    const double omega = kOmegaTarget * Smoothstep01(t_mid / kOmegaRampTime);
+    const double omega = kOmegaTarget * Smoothstep01(t_mid / opt.ramp_time);
     theta += omega * opt.dt;
     if (!hub_coef_indices.empty()) {
       rhs = rhs_base;
