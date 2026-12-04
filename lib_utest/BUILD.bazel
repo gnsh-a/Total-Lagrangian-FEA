@@ -162,3 +162,17 @@ cc_test(
         "@ipc_toolkit//:toolkit",
     ],
 )
+
+cc_test(
+    name = "utest_t10_ipc_surface",
+    srcs = ["utest_t10_ipc_surface.cc"],
+    data = ["//:data_meshes"],
+    deps = [
+        "//lib_src/collision:t10_ipc_surface",
+        "//lib_utils:mesh_manager",
+        "//lib_utils:surface_trimesh_extract",
+        "@eigen//:eigen",
+        "@googletest//:gtest_main",
+        "@ipc_toolkit//:toolkit",
+    ],
+)

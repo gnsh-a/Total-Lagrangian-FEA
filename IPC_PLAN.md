@@ -32,6 +32,18 @@ CPU IPC Toolkit 1.6.1 built with Bazel 9.3.1 using the dependency and edge-order
 bazel test -c opt //lib_utest:utest_ipc_toolkit --nocache_test_results --test_output=errors
 ```
 
+## Phase 2 verification
+
+The adapter builds a single Toolkit displacement map using the extractor's global node IDs. The fixed triangle has three zero rows in this map. For FE positions `x` and reference positions `X`, `mesh.displace_vertices(x - X)` gathers trial surface positions and `mesh.to_full_dof` maps either barrier derivative into FE node order.
+
+The six-element cube supplied 26 boundary vertices and 48 triangles from 27 FE nodes. Distinct trial displacements reached the corresponding boundary nodes and the three plate vertices stayed fixed. Both derivatives had 81 FE coordinates. The contact gradient and Hessian had nonzero contributions at a bottom midside node, and all contributions at the interior node were zero.
+
+At active contact with a slightly tilted plate, central differences in all 81 FE coordinates (step `1e-6`) gave relative errors of `4.56e-10` for the gradient and `1.90e-9` for the raw Hessian, against a tolerance of `1e-7`. Both mapping tests and the three Phase 1 cases passed.
+
+```sh
+bazel test -c opt //lib_utest:utest_t10_ipc_surface //lib_utest:utest_ipc_toolkit --nocache_test_results --test_output=errors
+```
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.
