@@ -15,6 +15,7 @@
 #include <cooperative_groups.h>
 #include <cublas_v2.h>
 #include <thrust/device_ptr.h>
+#include <thrust/device_vector.h>
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
 
@@ -157,15 +158,29 @@ __device__ int binary_search_column(const int *cols, int n_cols, int target) {
   return -1;  // Not found
 }
 
-__device__ __forceinline__ void add_sparse_hessian_entry(
+__device__ __forceinline__ bool add_sparse_hessian_entry(
     int row_dof, int col_dof, double value, const int *d_csr_row_offsets,
     const int *d_csr_col_indices, double *d_csr_values) {
   int row_begin  = d_csr_row_offsets[row_dof];
   int row_length = d_csr_row_offsets[row_dof + 1] - row_begin;
   int pos = binary_search_column(&d_csr_col_indices[row_begin], row_length,
                                  col_dof);
-  if (pos >= 0) {
-    atomicAdd(&d_csr_values[row_begin + pos], value);
+  if (pos < 0) return false;
+  atomicAdd(&d_csr_values[row_begin + pos], value);
+  return true;
+}
+
+__global__ void assemble_contact_tangent(
+    const tlfea::contact::ContactEntry* entries, int count, int ndof,
+    const double* dt, const int* rows, const int* cols, double* values,
+    int* invalid) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const auto e = entries[i];
+  if (e.row < 0 || e.row >= ndof || e.col < 0 || e.col >= ndof ||
+      !isfinite(e.value) ||
+      !add_sparse_hessian_entry(e.row, e.col, (*dt) * e.value, rows, cols, values)) {
+    atomicExch(invalid, 1);
   }
 }
 
@@ -1319,7 +1334,8 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
            cublas_ok(set_device_status, "cublasSetPointerMode(device)");
   };
 
-  auto evaluate_state = [&](auto *typed_data) {
+  auto evaluate_state = [&](auto *typed_data,
+                            std::vector<tlfea::contact::ContactEntry>* tangent = nullptr) {
     cudss_solve_compute_p<<<numBlocks_compute_p, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
 
@@ -1347,6 +1363,22 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     cudss_solve_compute_grad_l<<<numBlocks_grad_l, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
 
+    if (contact_) {
+      Eigen::VectorXd x, y, z;
+      h_data_->RetrievePositionToCPU(x, y, z);
+      Eigen::MatrixXd positions(n_coef_, 3);
+      positions << x, y, z;
+      const Eigen::VectorXd gradient = contact_->Evaluate(positions, tangent);
+      if (gradient.size() != n_dofs || !gradient.allFinite())
+        throw std::runtime_error("Invalid T10 contact gradient");
+      if (!gradient.isZero(0.0)) {
+        thrust::device_vector<double> device_gradient(gradient.data(),
+                                                      gradient.data() + n_dofs);
+        if (!axpy_host_alpha(1.0, thrust::raw_pointer_cast(device_gradient.data()),
+                             d_g_, "cuBLAS add contact gradient"))
+          throw std::runtime_error("Failed to add T10 contact gradient");
+      }
+    }
     HANDLE_ERROR(cudaDeviceSynchronize());
     return compute_l2_norm_cublas(d_g_, n_dofs);
   };
@@ -1415,6 +1447,12 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     cudss_solve_update_pos_prev<<<numBlocks_update_pos_prev, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
 
+    if (contact_) {
+      // The first FE and IPC evaluations must use the same x_n + h*v_guess.
+      cudss_solve_update_pos<<<numBlocks_update_pos, threadsPerBlock>>>(
+          d_newton_solver_, typed_data);
+    }
+    std::vector<tlfea::contact::ContactEntry> contact_tangent;
     for (int outer_iter = 0; outer_iter < h_max_outer_; ++outer_iter) {
       std::cout << "Outer iter " << outer_iter << std::endl;
 
@@ -1426,7 +1464,7 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
       for (int newton_iter = 0; newton_iter < h_max_inner_; ++newton_iter) {
         std::cout << "  Newton iter " << newton_iter << std::endl;
 
-        const double norm_g = evaluate_state(typed_data);
+        const double norm_g = evaluate_state(typed_data, &contact_tangent);
         last_norm_g         = norm_g;
         std::cout << "    ||g|| = " << std::scientific << norm_g << std::endl;
 
@@ -1473,6 +1511,20 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
         }
 
         HANDLE_ERROR(cudaDeviceSynchronize());
+
+        if (!contact_tangent.empty()) {
+          thrust::device_vector<tlfea::contact::ContactEntry> entries(contact_tangent);
+          thrust::device_vector<int> invalid(1, 0);
+          const int count = static_cast<int>(entries.size());
+          assemble_contact_tangent<<<(count + threadsPerBlock - 1) / threadsPerBlock,
+                                     threadsPerBlock>>>(
+              thrust::raw_pointer_cast(entries.data()), count, n_dofs, d_time_step_,
+              d_csr_row_offsets_, d_csr_col_indices_, d_csr_values_,
+              thrust::raw_pointer_cast(invalid.data()));
+          HANDLE_ERROR(cudaGetLastError());
+          if (invalid[0])
+            throw std::runtime_error("Invalid contact tangent or missing Newton CSR entry");
+        }
 
         cudssPhase_t factor_phase =
             (fixed_sparsity_pattern_ && factorization_done_)
@@ -1555,12 +1607,24 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     }
   };
 
-  if (type_ == TYPE_T10) {
-    run_newton_iterations(static_cast<GPU_FEAT10_Data *>(d_data_));
-  } else if (type_ == TYPE_3243) {
-    run_newton_iterations(static_cast<GPU_ANCF3243_Data *>(d_data_));
-  } else if (type_ == TYPE_3443) {
-    run_newton_iterations(static_cast<GPU_ANCF3443_Data *>(d_data_));
+  auto destroy_matrices = [&]() {
+    CUDSS_OK(cudssMatrixDestroy(dssA));
+    CUDSS_OK(cudssMatrixDestroy(dssB));
+    CUDSS_OK(cudssMatrixDestroy(dssX));
+  };
+  try {
+    if (type_ == TYPE_T10) {
+      run_newton_iterations(static_cast<GPU_FEAT10_Data *>(d_data_));
+    } else if (type_ == TYPE_3243) {
+      run_newton_iterations(static_cast<GPU_ANCF3243_Data *>(d_data_));
+    } else if (type_ == TYPE_3443) {
+      run_newton_iterations(static_cast<GPU_ANCF3443_Data *>(d_data_));
+    }
+  } catch (...) {
+    destroy_matrices();
+    HANDLE_ERROR(cudaEventDestroy(start));
+    HANDLE_ERROR(cudaEventDestroy(stop));
+    throw;
   }
 
   // Promote the accepted step to the next time-step reference only after the
@@ -1569,9 +1633,7 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
       d_newton_solver_);
   HANDLE_ERROR(cudaDeviceSynchronize());
 
-  CUDSS_OK(cudssMatrixDestroy(dssA));
-  CUDSS_OK(cudssMatrixDestroy(dssB));
-  CUDSS_OK(cudssMatrixDestroy(dssX));
+  destroy_matrices();
 
   HANDLE_ERROR(cudaDeviceSynchronize());
   float milliseconds = 0;

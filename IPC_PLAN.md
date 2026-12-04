@@ -44,6 +44,29 @@ At active contact with a slightly tilted plate, central differences in all 81 FE
 bazel test -c opt //lib_utest:utest_t10_ipc_surface //lib_utest:utest_ipc_toolkit --nocache_test_results --test_output=errors
 ```
 
+## Phase 3 verification
+
+The optional T10 contact input evaluates the area-weighted normal barrier on the CPU. The first contact-enabled evaluation forms the trial positions from the previous positions and the current velocity guess. Every subsequent residual evaluation, including line-search trials, uses the current FE positions. The solver adds the mapped gradient before evaluating the residual norm and adds the nonzero entries of the raw Hessian times the timestep to the existing GPU CSR matrix before cuDSS factorization. The assembly checks each requested CSR entry.
+
+The test reads the actual cuDSS right-hand side and the stored upper triangle on the six-element cube against the interior of the fixed triangle. Subtracting the contact-off system isolates contact. A second check central-differences the contact residual with respect to a nonuniform trial velocity, including an independent midside perturbation.
+
+| Timestep | Relative residual error vs Toolkit | Relative matrix error vs Toolkit | Relative tangent error vs velocity finite difference |
+|---|---:|---:|---:|
+| 0.002 | 0 | 6.28e-13 | 4.73e-10 |
+| 0.005 | 0 | 3.86e-14 | 1.19e-10 |
+
+With the plate outside the activation band, the loaded solution differed from the contact-disabled solution by 2.58e-24 in position norm and 8.25e-22 in velocity norm. At active contact the existing line search converged to a residual norm of 2.99e-9 against a tolerance of 1e-8. This check covers one initially feasible active step. Swept feasibility and the sustained-load acceptance case belong to Phases 5 and 6.
+
+All 15 GoogleTest cases in the six targets passed on the RTX 3070 Ti with CUDA 12.8 and Bazel 9.3.1.
+
+```sh
+bazel test -c opt --repo_env=CUDA_PATH=/usr/local/cuda-12.8 \
+  --nocache_test_results --local_test_jobs=1 --test_output=errors \
+  //lib_utest:utest_t10_ipc_newton //lib_utest:utest_t10_ipc_surface \
+  //lib_utest:utest_ipc_toolkit //lib_utest:utest_feat10_cudss \
+  //lib_utest:utest_t10_mass_positive //lib_utest:utest_sparse_mass
+```
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.

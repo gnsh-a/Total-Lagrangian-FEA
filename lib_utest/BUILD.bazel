@@ -176,3 +176,20 @@ cc_test(
         "@ipc_toolkit//:toolkit",
     ],
 )
+
+cc_test(
+    name = "utest_t10_ipc_newton",
+    srcs = ["utest_t10_ipc_newton.cc"],
+    data = ["//:data_meshes"],
+    linkopts = ["-L/usr/local/cuda/lib64", "-lcudart", "-lcusparse", "-lcudss", "-lcublas"],
+    tags = ["requires-gpu"],
+    deps = [
+        "//lib_src/collision:t10_ipc_surface",
+        "//lib_src/elements:FEAT10Data",
+        "//lib_src/solvers:solvers_syncednewton",
+        "//lib_utils:surface_trimesh_extract",
+        "@eigen//:eigen",
+        "@googletest//:gtest_main",
+        "@ipc_toolkit//:toolkit",
+    ],
+)

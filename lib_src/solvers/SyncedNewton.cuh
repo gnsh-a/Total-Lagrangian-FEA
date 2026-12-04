@@ -18,6 +18,9 @@
 #include <Eigen/Dense>
 
 #include <iostream>
+#include <stdexcept>
+
+#include "lib_src/collision/T10NewtonContact.h"
 
 #include "../../lib_utils/cuda_utils.h"
 #include "../../lib_utils/quadrature_utils.h"
@@ -379,6 +382,13 @@ class SyncedNewtonSolver : public SolverBase {
                             cudaMemcpyDeviceToDevice));
   }
 
+  // Optional caller-owned contact input. Keep it alive through Solve().
+  void SetT10Contact(const tlfea::contact::T10NewtonContact* contact) {
+    if (contact && type_ != TYPE_T10)
+      throw std::invalid_argument("T10 contact requires FEAT10 elements");
+    contact_ = contact;
+  }
+
   void OneStepNewtonCuDSS();
 
   void Solve() override {
@@ -393,6 +403,8 @@ class SyncedNewtonSolver : public SolverBase {
   void AnalyzeHessianSparsity();
 
  private:
+  friend struct SyncedNewtonAssemblyTestAccess;
+  const tlfea::contact::T10NewtonContact* contact_ = nullptr;  // host only
   ElementBase *h_data_;
   ElementType type_;
   ElementBase *d_data_;

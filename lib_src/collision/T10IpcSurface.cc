@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <ipc/collisions/normal/normal_collisions.hpp>
+#include <ipc/potentials/barrier_potential.hpp>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -74,6 +76,53 @@ ipc::CollisionMesh MakeT10ContactMesh(
     return (a < moving) != (b < moving);
   };
   return mesh;
+}
+
+T10IpcContact::T10IpcContact(const ANCFCPUUtils::SurfaceTriMesh& surface,
+                             const Eigen::MatrixXd& rest,
+                             const Eigen::Matrix3d& plate,
+                             double activation_distance, double stiffness)
+    : rest_(rest),
+      mesh_(MakeT10ContactMesh(surface, rest.rows(), plate)),
+      dhat_(activation_distance),
+      stiffness_(stiffness) {
+  if (rest.cols() != 3 || !rest.allFinite() || !std::isfinite(dhat_) ||
+      dhat_ <= 0 || !std::isfinite(stiffness_) || stiffness_ <= 0) {
+    throw std::invalid_argument(
+        "Invalid T10 IPC reference positions or barrier parameters");
+  }
+}
+
+Eigen::VectorXd T10IpcContact::Evaluate(
+    const Eigen::MatrixXd& positions,
+    std::vector<ContactEntry>* hessian) const {
+  if (positions.rows() != rest_.rows() || positions.cols() != 3 ||
+      !positions.allFinite()) {
+    throw std::invalid_argument("Invalid trial positions for T10 IPC contact");
+  }
+  const auto x = mesh_.displace_vertices(positions - rest_);
+  ipc::NormalCollisions pairs;
+  pairs.set_use_area_weighting(true);
+  pairs.set_collision_set_type(
+      ipc::NormalCollisions::CollisionSetType::IMPROVED_MAX_APPROX);
+  pairs.build(mesh_, x, dhat_);
+  const ipc::BarrierPotential barrier(dhat_, stiffness_,
+                                      /*use_physical_barrier=*/true);
+  if (hessian) {
+    hessian->clear();
+    const auto H = mesh_.to_full_dof(
+        barrier.hessian(pairs, mesh_, x, ipc::PSDProjectionMethod::NONE));
+    hessian->reserve(H.nonZeros());
+    for (int k = 0; k < H.outerSize(); ++k) {
+      for (Eigen::SparseMatrix<double>::InnerIterator it(H, k); it; ++it) {
+        if (it.value() != 0.) {
+          hessian->push_back({static_cast<int>(it.row()),
+                              static_cast<int>(it.col()), it.value()});
+        }
+      }
+    }
+  }
+  return mesh_.to_full_dof(barrier.gradient(pairs, mesh_, x));
 }
 
 }  // namespace tlfea::contact

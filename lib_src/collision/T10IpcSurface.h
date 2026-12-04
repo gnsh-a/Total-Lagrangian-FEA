@@ -2,6 +2,7 @@
 
 #include <ipc/collision_mesh.hpp>
 
+#include "T10NewtonContact.h"
 #include "lib_utils/surface_trimesh.h"
 
 namespace tlfea::contact {
@@ -14,5 +15,19 @@ namespace tlfea::contact {
 ipc::CollisionMesh MakeT10ContactMesh(
     const ANCFCPUUtils::SurfaceTriMesh& surface, int num_fe_nodes,
     const Eigen::Matrix3d& fixed_triangle);
+
+class T10IpcContact final : public T10NewtonContact {
+ public:
+  T10IpcContact(const ANCFCPUUtils::SurfaceTriMesh& surface,
+                const Eigen::MatrixXd& rest, const Eigen::Matrix3d& plate,
+                double activation_distance, double stiffness);
+  Eigen::VectorXd Evaluate(const Eigen::MatrixXd& positions,
+                           std::vector<ContactEntry>* hessian) const override;
+
+ private:
+  Eigen::MatrixXd rest_;
+  ipc::CollisionMesh mesh_;
+  double dhat_, stiffness_;
+};
 
 }  // namespace tlfea::contact

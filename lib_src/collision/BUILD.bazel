@@ -84,10 +84,17 @@ cuda_library(
 )
 
 cc_library(
+    name = "t10_newton_contact",
+    hdrs = ["T10NewtonContact.h"],
+    deps = ["@eigen//:eigen"],
+)
+
+cc_library(
     name = "t10_ipc_surface",
     srcs = ["T10IpcSurface.cc"],
     hdrs = ["T10IpcSurface.h"],
     deps = [
+        ":t10_newton_contact",
         "//lib_utils:surface_trimesh",
         "@eigen//:eigen",
         "@ipc_toolkit//:toolkit",

@@ -75,6 +75,7 @@ cuda_library(
     copts = ["--std=c++17", "-O3", "--use_fast_math", "--extra-device-vectorization"],
     linkopts = ["-lcusolver", "-lcublas", "-lcusparse", "-lcudss"],
     deps = [
+        "//lib_src/collision:t10_newton_contact",
         "//lib_src/elements:ANCF3243Data",
         "//lib_src/elements:ANCF3443Data",
         "//lib_src/elements:FEAT10Data",
