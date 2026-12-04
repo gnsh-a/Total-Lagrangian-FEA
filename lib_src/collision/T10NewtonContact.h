@@ -15,10 +15,15 @@ struct ContactEntry {
 // full symmetric position Hessian is returned once, without timestep scaling.
 class T10NewtonContact {
  public:
-  virtual ~T10NewtonContact()                                      = default;
+  virtual ~T10NewtonContact() = default;
+  virtual bool IntersectionFree(const Eigen::MatrixXd& positions) const = 0;
+  virtual double MaxStep(const Eigen::MatrixXd& from,
+                         const Eigen::MatrixXd& to) const               = 0;
+  virtual bool CollisionFree(const Eigen::MatrixXd& from,
+                             const Eigen::MatrixXd& to) const           = 0;
   virtual Eigen::VectorXd Evaluate(const Eigen::MatrixXd& positions,
                                    std::vector<ContactEntry>* hessian,
-                                   double* energy = nullptr) const = 0;
+                                   double* energy = nullptr) const      = 0;
 };
 
 }  // namespace tlfea::contact

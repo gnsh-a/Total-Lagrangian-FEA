@@ -88,6 +88,23 @@ On the six-element cube with a constant load, 16 directional finite differences 
 
 The tolerance was 1e-7. The descent check rejected the assembled nonzero residual used as an uphill direction, and the test verified the trial velocity was unchanged. All 17 GoogleTest cases passed across the six targets on the RTX 3070 Ti. Reproduce with the Bazel command in Phase 3.
 
+## Phase 5 verification
+
+With T10 contact enabled, the existing Newton solver checks the starting geometry, caps the initial velocity predictor and each Newton direction with Toolkit CCD, and backtracks using the Phase 4 incremental potential. A capped step starts at 90% of the Toolkit bound. A clear direction starts at 100%. For predicted energy decreases below floating-point resolution, acceptance also requires the residual norm to decrease. The solver checks the direct sweep from the beginning of the timestep to the converged positions before promoting the velocity.
+
+The material check uses the existing five quadrature points in each T10. At a given point, the deformation gradient varies linearly along the nodal motion. Its determinant is cubic, so the check evaluates both endpoints and any interior stationary points. This covers the entire motion at those sampled points. The geometric CCD test covers the triangulated boundary.
+
+| Check | Result |
+|---|---|
+| Initial predictor | A downward rigid predictor crossing the plate was capped. A clear upward predictor was accepted in full. |
+| First Newton direction | A manufactured 0.14 m downward motion started 0.11 m above the plate. Toolkit returned a bound of 0.785000 and the solver accepted a fraction of 0.706500. The clear upward case took the full step. Both satisfied the energy decrease check. |
+| Final physical sweep | Rejected a motion with clear endpoints on opposite sides of the plate. Independently rejected an interior inversion and a tangential singularity, each with positive endpoint determinants. |
+| Failed solve | A deliberately stiff barrier exhausted the energy search. A separate constrained solve exhausted its outer iterations after its multipliers had changed. The checked positions, trial and previous velocities, and multipliers exactly matched their values before the failed attempts. |
+
+The retried and fresh solves used the same tolerances and loads. Their final positions differed by 1.66e-20 in Euclidean norm. With the plate out of range, contact-on and contact-off solutions differed by 1.20e-19 in velocity norm. The active contact regression reached a residual norm of 2.99e-9 against its original tolerance of 1e-8.
+
+All 22 GoogleTest cases in the six Phase 3 targets passed. The ten Newton cases also passed on three additional runs with the same build and `--runs_per_test=3 --nocache_test_results --local_test_jobs=1`.
+
 ## Implementation order
 
 Each row is one reviewable change. Its check should pass before building the next behavior on top.

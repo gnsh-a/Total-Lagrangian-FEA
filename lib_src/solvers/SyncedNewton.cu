@@ -17,16 +17,17 @@
 #include <thrust/device_ptr.h>
 #include <thrust/device_vector.h>
 #include <thrust/execution_policy.h>
-#include <thrust/scan.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/logical.h>
+#include <thrust/scan.h>
 #include <thrust/transform_reduce.h>
 
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
 #include <limits>
-#include <vector>
 #include <type_traits>
+#include <vector>
 
 #include "../elements/ANCF3243Data.cuh"
 #include "../elements/ANCF3243DataFunc.cuh"
@@ -1220,6 +1221,92 @@ void SyncedNewtonSolver::AnalyzeHessianSparsity() {
   std::cout << "Sparsity analysis complete." << std::endl;
 }
 
+// At a fixed material quadrature point F(t) is affine along the nodal
+// segment. Its determinant is cubic, so endpoints and stationary points
+// suffice. Evaluate det(F) directly at each candidate to avoid cancellation.
+struct PositiveT10Motion {
+  GPU_FEAT10_Data *data;
+  SyncedNewtonSolver *solver;
+
+  __device__ bool operator()(int i) const {
+    constexpr int nq  = Quadrature::N_QP_T10_5;
+    const int element = i / nq, quadrature_point = i % nq;
+    Eigen::Matrix3d A = Eigen::Matrix3d::Zero(), Z = Eigen::Matrix3d::Zero();
+    const auto connectivity = data->element_connectivity();
+    const auto gradients    = data->grad_N_ref(element, quadrature_point);
+    const int origin        = connectivity(element, 0);
+    for (int a = 1; a < 10; ++a) {
+      const int n = connectivity(element, a);
+      const Eigen::Vector3d old(
+          solver->x12_prev()[n] - solver->x12_prev()[origin],
+          solver->y12_prev()[n] - solver->y12_prev()[origin],
+          solver->z12_prev()[n] - solver->z12_prev()[origin]);
+      const Eigen::Vector3d end(data->x12()[n] - data->x12()[origin],
+                                data->y12()[n] - data->y12()[origin],
+                                data->z12()[n] - data->z12()[origin]);
+      const Eigen::RowVector3d g = gradients.row(a);
+      A += old * g;
+      Z += end * g;
+    }
+    double scale = 0.;
+    for (int j = 0; j < 9; ++j) {
+      if (!isfinite(A(j)) || !isfinite(Z(j)))
+        return false;
+      scale = fmax(scale, fmax(fabs(A(j)), fabs(Z(j))));
+    }
+    if (scale == 0.)
+      return false;
+    A /= scale;
+    Z /= scale;
+    const Eigen::Matrix3d B = Z - A;
+    const double c0 = A.determinant(), end = Z.determinant(),
+                 c3      = B.determinant();
+    constexpr double tol = 64. * std::numeric_limits<double>::epsilon();
+    if (!(c0 > tol && end > tol))
+      return false;
+    const double minus = (A - B).determinant();
+    const double c2 = 0.5 * (end + minus) - c0, c1 = 0.5 * (end - minus) - c3;
+    const double disc = c2 * c2 - 3. * c3 * c1;
+    if (disc < 0.)
+      return true;
+    const double u = -c2 - copysign(sqrt(disc), c2);
+    // Stable quadratic formula for 3 c3 t² + 2 c2 t + c1 = 0.
+    const double roots[2] = {c3 == 0. ? 0. : u / (3. * c3),
+                             u == 0. ? 0. : c1 / u};
+    for (double t : roots) {
+      if (t > 0. && t < 1. && !((A + t * B).determinant() > tol))
+        return false;
+    }
+    return true;
+  }
+};
+
+bool SyncedNewtonSolver::T10MaterialMotionValid() const {
+  const auto first = thrust::make_counting_iterator(0);
+  return thrust::all_of(
+      thrust::device, first, first + n_beam_ * Quadrature::N_QP_T10_5,
+      PositiveT10Motion{static_cast<GPU_FEAT10_Data *>(d_data_),
+                        d_newton_solver_});
+}
+
+Eigen::MatrixXd SyncedNewtonSolver::T10Positions() const {
+  Eigen::VectorXd x, y, z;
+  h_data_->RetrievePositionToCPU(x, y, z);
+  Eigen::MatrixXd positions(n_coef_, 3);
+  positions << x, y, z;
+  return positions;
+}
+
+void SyncedNewtonSolver::CheckT10PhysicalStep(
+    const Eigen::MatrixXd &start) const {
+  if (!contact_->CollisionFree(start, T10Positions()))
+    throw std::runtime_error(
+        "T10 physical timestep crosses the contact surface");
+  if (!T10MaterialMotionValid())
+    throw std::runtime_error(
+        "T10 physical timestep has a singular or inverted sampled Jacobian");
+}
+
 void SyncedNewtonSolver::OneStepNewtonCuDSS() {
   trial_potential_ = std::numeric_limits<double>::quiet_NaN();
   // CuDSS solve requires a pre-built sparse Hessian CSR pattern
@@ -1258,6 +1345,20 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     }
   }
 
+  const int n_dofs = 3 * n_coef_;
+  Eigen::MatrixXd step_start;
+  Eigen::VectorXd saved_guess, saved_lambda;
+  if (contact_) {
+    step_start = T10Positions();
+    saved_guess.resize(n_dofs);
+    HANDLE_ERROR(cudaMemcpy(saved_guess.data(), d_v_guess_,
+                            n_dofs * sizeof(double), cudaMemcpyDeviceToHost));
+    saved_lambda.resize(n_constraints_);
+    if (n_constraints_)
+      HANDLE_ERROR(cudaMemcpy(saved_lambda.data(), d_lambda_guess_,
+                              n_constraints_ * sizeof(double),
+                              cudaMemcpyDeviceToHost));
+  }
   cudaEvent_t start, stop;
   HANDLE_ERROR(cudaEventCreate(&start));
   HANDLE_ERROR(cudaEventCreate(&stop));
@@ -1311,7 +1412,6 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
       (n_constraints_ + threadsPerBlock - 1) / threadsPerBlock;
   int numBlocks_update_prev_v =
       (n_coef_ * 3 + threadsPerBlock - 1) / threadsPerBlock;
-  int n_dofs = 3 * n_coef_;
 
   if (!cudss_handle_) {
     CUDSS_OK(cudssCreate(&cudss_handle_));
@@ -1396,8 +1496,7 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
            cublas_ok(set_device_status, "cublasSetPointerMode(device)");
   };
 
-  auto evaluate_state = [&](auto *typed_data,
-                            std::vector<tlfea::contact::ContactEntry>* tangent = nullptr) {
+  auto evaluate_fe = [&](auto *typed_data) {
     cudss_solve_compute_p<<<numBlocks_compute_p, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
 
@@ -1424,25 +1523,32 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
 
     cudss_solve_compute_grad_l<<<numBlocks_grad_l, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
-
+  };
+  auto evaluate_state = [&](auto *typed_data,
+                            std::vector<tlfea::contact::ContactEntry> *tangent =
+                                nullptr) {
+    evaluate_fe(typed_data);
     if (contact_) {
-      Eigen::VectorXd x, y, z;
-      h_data_->RetrievePositionToCPU(x, y, z);
-      Eigen::MatrixXd positions(n_coef_, 3);
-      positions << x, y, z;
+      const auto positions  = T10Positions();
       double barrier_energy = 0.;
-      const Eigen::VectorXd gradient = contact_->Evaluate(
-          positions, tangent, h_enable_line_search_ ? &barrier_energy : nullptr);
-      if (h_enable_line_search_) {
-        const int count = std::max({n_dofs, n_constraints_, n_beam_ * Quadrature::N_QP_T10_5});
-        const auto first = thrust::make_counting_iterator(0);
-        trial_potential_ = thrust::transform_reduce(
-            thrust::device, first, first + count,
-            T10PotentialTerm{static_cast<GPU_FEAT10_Data*>(d_data_), d_newton_solver_, barrier_energy},
-            0., thrust::plus<double>());
+      const Eigen::VectorXd gradient =
+          contact_->Evaluate(positions, tangent, &barrier_energy);
+      const int count =
+          std::max({n_dofs, n_constraints_, n_beam_ * Quadrature::N_QP_T10_5});
+      const auto first = thrust::make_counting_iterator(0);
+      trial_potential_ = thrust::transform_reduce(
+          thrust::device, first, first + count,
+          T10PotentialTerm{static_cast<GPU_FEAT10_Data *>(d_data_),
+                           d_newton_solver_, barrier_energy},
+          0., thrust::plus<double>());
+      if (gradient.size() != n_dofs)
+        throw std::runtime_error("Invalid T10 contact gradient size");
+      if (!std::isfinite(trial_potential_) || !gradient.allFinite()) {
+        if (!tangent)
+          return std::numeric_limits<double>::infinity();
+        throw std::runtime_error(
+            "T10 IPC requires finite undamped SVK energy and gradient");
       }
-      if (gradient.size() != n_dofs || !gradient.allFinite())
-        throw std::runtime_error("Invalid T10 contact gradient");
       if (!gradient.isZero(0.0)) {
         thrust::device_vector<double> device_gradient(gradient.data(),
                                                       gradient.data() + n_dofs);
@@ -1455,8 +1561,9 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     return compute_l2_norm_cublas(d_g_, n_dofs);
   };
 
-  auto armijo_line_search = [&](auto *typed_data, double norm_g) {
-    const double phi0 = 0.5 * norm_g * norm_g;
+  auto armijo_line_search = [&](auto *typed_data, double norm_g, double slope,
+                                double &accepted_norm) {
+    const double phi0 = contact_ ? trial_potential_ : 0.5 * norm_g * norm_g;
 
     if (!copy_device_vector(d_v_guess_, d_dv_,
                             "cublasDcopy(line search backup)")) {
@@ -1465,6 +1572,19 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
 
     double alpha          = 1.0;
     double accepted_alpha = -1.0;
+    Eigen::MatrixXd base;
+    if (contact_) {
+      base = T10Positions();
+      if (!axpy_host_alpha(1., d_delta_v_, d_v_guess_, "form full CCD trial"))
+        return false;
+      cudss_solve_update_pos<<<numBlocks_update_pos, threadsPerBlock>>>(
+          d_newton_solver_, typed_data);
+      alpha = contact_->MaxStep(base, T10Positions());
+      if (!(alpha > 0. && alpha <= 1.))
+        return false;
+      if (alpha < 1.)
+        alpha *= 0.9;  // leave a finite barrier gap at a capped step
+    }
 
     for (int ls_iter = 0; ls_iter < max_armijo_backtracks; ++ls_iter) {
       if (!copy_device_vector(d_dv_, d_v_guess_,
@@ -1480,11 +1600,26 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
       cudss_solve_update_pos<<<numBlocks_update_pos, threadsPerBlock>>>(
           d_newton_solver_, typed_data);
 
+      if (contact_ && (!contact_->CollisionFree(base, T10Positions()) ||
+                       !T10MaterialMotionValid())) {
+        alpha *= armijo_shrink;
+        continue;
+      }
       const double trial_norm_g = evaluate_state(typed_data);
-      const double phi_trial    = 0.5 * trial_norm_g * trial_norm_g;
-      const double phi_bound    = (1.0 - 2.0 * armijo_c1 * alpha) * phi0;
-
-      if (phi_trial <= phi_bound) {
+      const double phi_trial =
+          contact_ ? trial_potential_ : 0.5 * trial_norm_g * trial_norm_g;
+      const double decrease =
+          contact_ ? armijo_c1 * alpha * slope : -2. * armijo_c1 * alpha * phi0;
+      const double roundoff = 32. * std::numeric_limits<double>::epsilon() *
+                              std::max({1., std::abs(phi0), std::abs(phi_trial)});
+      // Near stationarity the predicted energy decrease can be smaller than
+      // rounding in the total potential. Require residual improvement there.
+      const bool unresolved = contact_ && -alpha * slope <= roundoff;
+      const bool accept =
+          unresolved ? phi_trial <= phi0 + roundoff && trial_norm_g < norm_g
+                     : phi_trial <= phi0 + decrease;
+      if (std::isfinite(trial_norm_g) && std::isfinite(phi_trial) && accept) {
+        accepted_norm  = trial_norm_g;
         accepted_alpha = alpha;
         break;
       }
@@ -1515,14 +1650,42 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     return true;
   };
 
+  auto check_linear_solve = [&](cudssStatus_t result) {
+    if (contact_ && result != CUDSS_STATUS_SUCCESS)
+      throw std::runtime_error(
+          "T10 contact cuDSS factorization or solve failed");
+    CUDSS_OK(result);
+  };
   auto run_newton_iterations = [&](auto *typed_data) {
     cudss_solve_update_pos_prev<<<numBlocks_update_pos_prev, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
 
     if (contact_) {
-      // The first FE and IPC evaluations must use the same x_n + h*v_guess.
+      if (!contact_->IntersectionFree(step_start) || !T10MaterialMotionValid())
+        throw std::runtime_error("Infeasible initial T10 contact geometry");
       cudss_solve_update_pos<<<numBlocks_update_pos, threadsPerBlock>>>(
           d_newton_solver_, typed_data);
+      double alpha = contact_->MaxStep(step_start, T10Positions());
+      if (!(alpha >= 0. && alpha <= 1.))
+        throw std::runtime_error("Invalid T10 predictor bound");
+      if (alpha < 1.)
+        alpha *= 0.9;
+      for (int backtrack = 0;; ++backtrack) {
+        if (alpha < 1.) {
+          const Eigen::VectorXd guess = alpha * saved_guess;
+          HANDLE_ERROR(cudaMemcpy(d_v_guess_, guess.data(),
+                                  n_dofs * sizeof(double),
+                                  cudaMemcpyHostToDevice));
+          cudss_solve_update_pos<<<numBlocks_update_pos, threadsPerBlock>>>(
+              d_newton_solver_, typed_data);
+        }
+        if (T10MaterialMotionValid() &&
+            contact_->CollisionFree(step_start, T10Positions()))
+          break;
+        if (alpha == 0.)
+          throw std::runtime_error("No feasible T10 predictor");
+        alpha = backtrack >= max_armijo_backtracks ? 0. : 0.5 * alpha;
+      }
     }
     std::vector<tlfea::contact::ContactEntry> contact_tangent;
     for (int outer_iter = 0; outer_iter < h_max_outer_; ++outer_iter) {
@@ -1602,20 +1765,28 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
             (fixed_sparsity_pattern_ && factorization_done_)
                 ? CUDSS_PHASE_REFACTORIZATION
                 : CUDSS_PHASE_FACTORIZATION;
-        CUDSS_OK(cudssExecute(cudss_handle_, factor_phase, cudss_config_,
-                              cudss_data_, dssA, dssX, dssB));
+        check_linear_solve(cudssExecute(cudss_handle_, factor_phase,
+                                        cudss_config_, cudss_data_, dssA, dssX,
+                                        dssB));
         factorization_done_ = true;
 
         HANDLE_ERROR(cudaMemset(d_delta_v_, 0, n_dofs * sizeof(double)));
-        CUDSS_OK(cudssExecute(cudss_handle_, CUDSS_PHASE_SOLVE, cudss_config_,
-                              cudss_data_, dssA, dssX, dssB));
+        check_linear_solve(cudssExecute(cudss_handle_, CUDSS_PHASE_SOLVE,
+                                        cudss_config_, cudss_data_, dssA, dssX,
+                                        dssB));
 
-        if (contact_) {
-          RequireDescentSlope(d_delta_v_);
-        }
-        if (h_enable_line_search_) {
-          if (!armijo_line_search(typed_data, norm_g)) {
+        const double slope = contact_ ? RequireDescentSlope(d_delta_v_) : 0.;
+        if (contact_ || h_enable_line_search_) {
+          if (!armijo_line_search(typed_data, norm_g, slope, last_norm_g)) {
+            if (contact_)
+              throw std::runtime_error("T10 contact line search exhausted");
             line_search_failed = true;
+            break;
+          }
+          if (contact_ && (last_norm_g < h_inner_atol_ ||
+                           (h_inner_rtol_ > 0. &&
+                            last_norm_g <= h_inner_rtol_ * norm_g0))) {
+            inner_converged = true;
             break;
           }
         } else {
@@ -1627,6 +1798,9 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
       }
 
       if (!inner_converged) {
+        if (contact_)
+          throw std::runtime_error(
+              "T10 contact Newton iteration limit reached");
         if (line_search_failed) {
           std::cout
               << "  Outer iter " << outer_iter
@@ -1676,10 +1850,11 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
         }
       }
 
-      if (inner_converged && constraints_converged) {
-        break;
-      }
+      if (inner_converged && constraints_converged)
+        return;
     }
+    if (contact_)
+      throw std::runtime_error("T10 contact outer iteration limit reached");
   };
 
   auto destroy_matrices = [&]() {
@@ -1695,7 +1870,25 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     } else if (type_ == TYPE_3443) {
       run_newton_iterations(static_cast<GPU_ANCF3443_Data *>(d_data_));
     }
+    if (contact_)
+      CheckT10PhysicalStep(step_start);
   } catch (...) {
+    if (contact_) {
+      static_cast<GPU_FEAT10_Data *>(h_data_)->UpdatePositions(
+          step_start.col(0), step_start.col(1), step_start.col(2));
+      HANDLE_ERROR(cudaMemcpy(d_v_guess_, saved_guess.data(),
+                              n_dofs * sizeof(double), cudaMemcpyHostToDevice));
+      if (n_constraints_)
+        HANDLE_ERROR(cudaMemcpy(d_lambda_guess_, saved_lambda.data(),
+                                n_constraints_ * sizeof(double),
+                                cudaMemcpyHostToDevice));
+      // v_prev is promoted only after commit. Refresh FE stress, force and
+      // constraint caches at the restored configuration before returning.
+      evaluate_fe(static_cast<GPU_FEAT10_Data *>(d_data_));
+      HANDLE_ERROR(cudaDeviceSynchronize());
+      trial_potential_    = std::numeric_limits<double>::quiet_NaN();
+      factorization_done_ = false;
+    }
     destroy_matrices();
     HANDLE_ERROR(cudaEventDestroy(start));
     HANDLE_ERROR(cudaEventDestroy(stop));

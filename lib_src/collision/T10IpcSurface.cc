@@ -4,6 +4,7 @@
 #include <climits>
 #include <cmath>
 #include <ipc/collisions/normal/normal_collisions.hpp>
+#include <ipc/ipc.hpp>
 #include <ipc/potentials/barrier_potential.hpp>
 #include <set>
 #include <stdexcept>
@@ -93,14 +94,37 @@ T10IpcContact::T10IpcContact(const ANCFCPUUtils::SurfaceTriMesh& surface,
   }
 }
 
-Eigen::VectorXd T10IpcContact::Evaluate(const Eigen::MatrixXd& positions,
-                                        std::vector<ContactEntry>* hessian,
-                                        double* energy) const {
+Eigen::MatrixXd T10IpcContact::Vertices(
+    const Eigen::MatrixXd& positions) const {
   if (positions.rows() != rest_.rows() || positions.cols() != 3 ||
       !positions.allFinite()) {
     throw std::invalid_argument("Invalid trial positions for T10 IPC contact");
   }
-  const auto x = mesh_.displace_vertices(positions - rest_);
+  return mesh_.displace_vertices(positions - rest_);
+}
+
+bool T10IpcContact::IntersectionFree(const Eigen::MatrixXd& positions) const {
+  return !ipc::has_intersections(mesh_, Vertices(positions));
+}
+
+double T10IpcContact::MaxStep(const Eigen::MatrixXd& from,
+                              const Eigen::MatrixXd& to) const {
+  const double alpha =
+      ipc::compute_collision_free_stepsize(mesh_, Vertices(from), Vertices(to));
+  if (!(alpha >= 0. && alpha <= 1.))
+    throw std::runtime_error("Invalid T10 IPC CCD bound");
+  return alpha;
+}
+
+bool T10IpcContact::CollisionFree(const Eigen::MatrixXd& from,
+                                  const Eigen::MatrixXd& to) const {
+  return ipc::is_step_collision_free(mesh_, Vertices(from), Vertices(to));
+}
+
+Eigen::VectorXd T10IpcContact::Evaluate(const Eigen::MatrixXd& positions,
+                                        std::vector<ContactEntry>* hessian,
+                                        double* energy) const {
+  const auto x = Vertices(positions);
   ipc::NormalCollisions pairs;
   pairs.set_use_area_weighting(true);
   pairs.set_collision_set_type(

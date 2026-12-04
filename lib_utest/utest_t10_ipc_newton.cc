@@ -13,6 +13,11 @@ struct NewtonResult {
   double final_residual_norm;
 };
 
+struct StepState {
+  Eigen::MatrixXd positions;
+  Eigen::VectorXd guess, previous, multipliers;
+};
+
 struct TrialSample {
   double potential;
   Eigen::VectorXd residual;
@@ -26,6 +31,34 @@ struct SyncedNewtonAssemblyTestAccess {
                             const Eigen::Vector3d& lambda) {
     HANDLE_ERROR(cudaMemcpy(solver.d_lambda_guess_, lambda.data(),
                             3 * sizeof(double), cudaMemcpyHostToDevice));
+  }
+
+  static StepState State(const SyncedNewtonSolver& solver) {
+    auto download = [](const double* device, int count) {
+      Eigen::VectorXd values(count);
+      if (count) {
+        HANDLE_ERROR(cudaMemcpy(values.data(), device, count * sizeof(double),
+                                cudaMemcpyDeviceToHost));
+      }
+      return values;
+    };
+    int n = 3 * solver.n_coef_;
+    return {solver.T10Positions(), download(solver.d_v_guess_, n),
+            download(solver.d_v_prev_, n),
+            download(solver.d_lambda_guess_, solver.n_constraints_)};
+  }
+
+  static void CheckPhysical(SyncedNewtonSolver& solver, GPU_FEAT10_Data& data,
+                            const Eigen::MatrixXd& start,
+                            const Eigen::MatrixXd& end) {
+    double* old[] = {solver.d_x12_prev, solver.d_y12_prev, solver.d_z12_prev};
+    for (int axis = 0; axis < 3; ++axis) {
+      HANDLE_ERROR(cudaMemcpy(old[axis], start.col(axis).data(),
+                              start.rows() * sizeof(double),
+                              cudaMemcpyHostToDevice));
+    }
+    data.UpdatePositions(end.col(0), end.col(1), end.col(2));
+    solver.CheckT10PhysicalStep(start);
   }
 
   static TrialSample ReadTrial(const SyncedNewtonSolver& solver) {
@@ -115,7 +148,15 @@ class IpcNewton : public testing::Test {
     solver.SetParameters(&p);
     solver.SetInitialVelocity(velocity);
     solver.SetT10Contact(contact);
-    solver.Solve();
+    try {
+      solver.Solve();
+    } catch (const std::runtime_error& e) {
+      // The one-iteration assembly probe reads the first cuDSS system even
+      // when solving the full timestep needs more iterations.
+      if (!contact || iterations != 1 ||
+          std::string(e.what()) != "T10 contact Newton iteration limit reached")
+        throw;
+    }
     auto result = SyncedNewtonAssemblyTestAccess::Read(solver);
     Eigen::VectorXd x, y, z;
     data.RetrievePositionToCPU(x, y, z);
@@ -134,7 +175,7 @@ class IpcNewton : public testing::Test {
     SyncedNewtonSolver solver(&data, data.get_n_constraint());
     // Exit at the first evaluated state, before a Newton step changes the
     // trial.
-    SyncedNewtonParams p{1e30, 0., 1e-8, penalty, 1, 1, h, true};
+    SyncedNewtonParams p{1e30, 0., 1e30, penalty, 1, 1, h, true};
     solver.Setup();
     solver.SetParameters(&p);
     solver.SetInitialVelocity(previous);
@@ -293,6 +334,212 @@ TEST_F(IpcNewton, IncrementalPotentialHasAssembledVelocityGradient) {
 TEST_F(IpcNewton, RejectsUphillDirectionBeforeVelocityUpdate) {
   T10IpcContact active(surface, rest, plate, dhat, stiffness);
   Sample(active, .005, zero, zero, false, true);
+}
+
+TEST_F(IpcNewton, CapsCrossingPredictorAndKeepsClearPredictor) {
+  plate.col(2).setZero();
+  T10IpcContact contact(surface, rest, plate, dhat, stiffness);
+  const double h = .005;
+  for (double speed : {-12., 1.}) {
+    GPU_FEAT10_Data data(manager.GetAllElements().rows(), rest.rows());
+    Initialize(data);
+    SyncedNewtonSolver solver(&data, 0);
+    // Admit the first feasible predictor so we can observe it directly.
+    SyncedNewtonParams p{1e30, 0., 1e-8, 1., 1, 1, h, false};
+    Eigen::VectorXd v = zero;
+    for (int n = 0; n < rest.rows(); ++n)
+      v[3 * n + 2] = speed;
+    solver.Setup();
+    solver.SetParameters(&p);
+    solver.SetInitialVelocity(v);
+    solver.SetT10Contact(&contact);
+    solver.Solve();
+    const auto state       = SyncedNewtonAssemblyTestAccess::State(solver);
+    Eigen::MatrixXd target = rest;
+    target.col(2).array() += h * speed;
+    const double cap = contact.MaxStep(rest, target);
+    EXPECT_NEAR(state.guess.dot(v) / v.squaredNorm(),
+                speed < 0. ? .9 * cap : 1., 1e-10);
+    EXPECT_EQ(cap < 1., speed < 0.);
+    EXPECT_TRUE(contact.CollisionFree(rest, state.positions));
+    EXPECT_GT(state.positions.col(2).minCoeff(), 0.);
+    data.Destroy();
+  }
+}
+
+TEST_F(IpcNewton, CapsCrossingNewtonDirectionAndAcceptsFullClearMotion) {
+  plate.col(2).setConstant(-.08);
+  T10IpcContact contact(surface, rest, plate, dhat, 10.);
+  const double h = .02;
+  for (double speed : {-7., 1.}) {
+    GPU_FEAT10_Data data(manager.GetAllElements().rows(), rest.rows());
+    Initialize(data);
+    std::vector<int> rows, cols;
+    std::vector<double> values;
+    data.RetrieveMassCSRToCPU(rows, cols, values);
+    ASSERT_FALSE(values.empty());
+    // f = M v_target / h gives a known first Newton direction (rigid
+    // translation).
+    Eigen::VectorXd v = zero, load = zero;
+    for (int n = 0; n < rest.rows(); ++n) {
+      v[3 * n + 2] = speed;
+      for (int k = rows[n]; k < rows[n + 1]; ++k)
+        load[3 * n + 2] += values[k] * speed / h;
+    }
+    data.SetExternalForce(load);
+    SyncedNewtonSolver solver(&data, 0);
+    SyncedNewtonParams p{1e-8, .95, 1e-8, 1., 1, 1, h, false};
+    solver.Setup();
+    solver.SetParameters(&p);
+    solver.SetInitialVelocity(zero);
+    solver.SetT10Contact(&contact);
+    solver.Solve();
+    const auto state       = SyncedNewtonAssemblyTestAccess::State(solver);
+    Eigen::MatrixXd target = rest;
+    target.col(2).array() += h * speed;
+    const double cap   = contact.MaxStep(rest, target);
+    const double alpha = state.guess.dot(v) / v.squaredNorm();
+    EXPECT_LT((state.guess - alpha * v).norm(), 1e-9);
+    EXPECT_GT(alpha, 0.);
+    EXPECT_LE(alpha, cap + 1e-10);
+    if (speed < 0.) {
+      EXPECT_LT(cap, 1.);
+      RecordProperty("crossing_newton_step_fraction",
+                     (testing::Message() << alpha).GetString());
+      RecordProperty("crossing_newton_ccd_bound",
+                     (testing::Message() << cap).GetString());
+    } else {
+      EXPECT_NEAR(alpha, 1., 1e-10);
+    }
+    EXPECT_TRUE(contact.CollisionFree(rest, state.positions));
+    EXPECT_GT(state.positions.col(2).minCoeff() - plate(0, 2), 0.);
+    EXPECT_LE(solver.LastT10TrialPotential(), -1e-4 * alpha * load.dot(v));
+    data.Destroy();
+  }
+}
+
+// With the barrier just outside activation at the starting point, stiffness
+// does not affect the first Newton direction. An intentionally extreme value
+// makes even the smallest backtracked trial cost more than the initial state.
+TEST_F(IpcNewton, ExhaustedEnergySearchRollsBack) {
+  plate.col(2).setConstant(-.0700000001);
+  T10IpcContact contact(surface, rest, plate, dhat, 1e32);
+  ASSERT_TRUE(contact.Evaluate(rest, nullptr).isZero(0.));
+  GPU_FEAT10_Data data(manager.GetAllElements().rows(), rest.rows());
+  Initialize(data);
+  data.SetExternalForce(zero);
+  SyncedNewtonSolver solver(&data, 0);
+  solver.Setup();
+  SyncedNewtonParams p{1e-8, 0., 1e-8, 1., 1, 10, .02, false};
+  solver.SetParameters(&p);
+  Eigen::VectorXd incoming = zero;
+  for (int n = 0; n < rest.rows(); ++n)
+    incoming[3 * n + 2] = -7.;
+  solver.SetInitialVelocity(incoming);
+  HANDLE_ERROR(cudaMemcpy(solver.GetVelocityGuessDevicePtr(), zero.data(),
+                          zero.size() * sizeof(double),
+                          cudaMemcpyHostToDevice));
+  solver.SetT10Contact(&contact);
+  try {
+    solver.Solve();
+    FAIL() << "Expected the energy search to exhaust its trials";
+  } catch (const std::runtime_error& e) {
+    EXPECT_STREQ(e.what(), "T10 contact line search exhausted");
+  }
+  const auto restored = SyncedNewtonAssemblyTestAccess::State(solver);
+  EXPECT_EQ(restored.positions, rest);
+  EXPECT_EQ(restored.previous, incoming);
+  EXPECT_EQ(restored.guess, zero);
+  data.Destroy();
+}
+
+TEST_F(IpcNewton, FinalSweepRejectsCrossingAndIntermediateMaterialInversion) {
+  plate.col(2).setZero();
+  T10IpcContact contact(surface, rest, plate, dhat, stiffness);
+  GPU_FEAT10_Data data(manager.GetAllElements().rows(), rest.rows());
+  Initialize(data);
+  SyncedNewtonSolver solver(&data, 0);
+  solver.Setup();
+  solver.SetT10Contact(&contact);
+  auto check = [&](const Eigen::MatrixXd& end) {
+    SyncedNewtonAssemblyTestAccess::CheckPhysical(solver, data, rest, end);
+  };
+  Eigen::MatrixXd end = rest;
+  end.col(2).array() += 1.;
+  EXPECT_NO_THROW(check(end));
+  end.col(2).array() -= 3.;
+  ASSERT_TRUE(contact.IntersectionFree(end));
+  EXPECT_THROW(check(end), std::runtime_error);
+  // det F(1) = 1 in both cases. The first motion inverts inside the step,
+  // and the second touches a singular configuration at t = 1/2.
+  for (double scale : {-2., -1.}) {
+    end = rest;
+    end.col(0) *= scale;
+    end.col(1) /= scale;
+    ASSERT_TRUE(contact.CollisionFree(rest, end));
+    EXPECT_THROW(check(end), std::runtime_error);
+  }
+  end = rest;
+  end.col(2).array() -= .15;
+  ASSERT_FALSE(contact.IntersectionFree(end));
+  data.UpdatePositions(end.col(0), end.col(1), end.col(2));
+  SyncedNewtonParams p{1e-8, 0., 1e-8, 1., 1, 12, .005, false};
+  solver.SetParameters(&p);
+  EXPECT_THROW(solver.Solve(), std::runtime_error);
+  EXPECT_EQ(SyncedNewtonAssemblyTestAccess::State(solver).positions, end);
+  data.Destroy();
+}
+
+TEST_F(IpcNewton, FailedConstrainedStepRestoresStateAndCanBeRetried) {
+  T10IpcContact contact(surface, rest, plate, dhat, stiffness);
+  auto solve = [&](bool fail_first) {
+    GPU_FEAT10_Data data(manager.GetAllElements().rows(), rest.rows());
+    Initialize(data, true);
+    SyncedNewtonSolver solver(&data, data.get_n_constraint());
+    SyncedNewtonParams p{1e-7, 0., 1e-10, 1e9, 40, 20, .005, false};
+    solver.Setup();
+    solver.SetInitialVelocity(Eigen::VectorXd::Constant(zero.size(), -.01));
+    const Eigen::VectorXd guess = Eigen::VectorXd::Constant(zero.size(), -.006);
+    HANDLE_ERROR(cudaMemcpy(solver.GetVelocityGuessDevicePtr(), guess.data(),
+                            guess.size() * sizeof(double),
+                            cudaMemcpyHostToDevice));
+    SyncedNewtonAssemblyTestAccess::SetMultiplier(solver, multiplier);
+    solver.SetT10Contact(&contact);
+    if (fail_first) {
+      const auto before   = SyncedNewtonAssemblyTestAccess::State(solver);
+      auto exhausted      = p;
+      exhausted.max_outer = 1;
+      solver.SetParameters(&exhausted);
+      try {
+        solver.Solve();
+        ADD_FAILURE() << "Expected to exhaust the multiplier iterations";
+      } catch (const std::runtime_error& e) {
+        EXPECT_STREQ(e.what(), "T10 contact outer iteration limit reached");
+      }
+      const auto after = SyncedNewtonAssemblyTestAccess::State(solver);
+      EXPECT_EQ(after.positions, before.positions);
+      EXPECT_EQ(after.guess, before.guess);
+      EXPECT_EQ(after.previous, before.previous);
+      EXPECT_EQ(after.multipliers, before.multipliers);
+      EXPECT_TRUE(std::isnan(solver.LastT10TrialPotential()));
+    }
+    solver.SetParameters(&p);
+    solver.Solve();
+    auto result = SyncedNewtonAssemblyTestAccess::State(solver);
+    data.Destroy();
+    return result;
+  };
+  const auto retried = solve(true);
+  const auto fresh   = solve(false);
+  EXPECT_LT((retried.positions - fresh.positions).norm(), 1e-10);
+  EXPECT_LT((retried.guess - fresh.guess).norm(), 1e-8);
+  EXPECT_LT((retried.multipliers - fresh.multipliers).norm(), 1e-4);
+  EXPECT_EQ(retried.previous, retried.guess);
+  EXPECT_GT((retried.multipliers - multiplier).norm(), 1.);
+  RecordProperty(
+      "retry_position_difference",
+      (testing::Message() << (retried.positions - fresh.positions).norm())
+          .GetString());
 }
 
 }  // namespace

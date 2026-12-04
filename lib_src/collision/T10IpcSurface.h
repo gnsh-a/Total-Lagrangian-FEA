@@ -21,11 +21,17 @@ class T10IpcContact final : public T10NewtonContact {
   T10IpcContact(const ANCFCPUUtils::SurfaceTriMesh& surface,
                 const Eigen::MatrixXd& rest, const Eigen::Matrix3d& plate,
                 double activation_distance, double stiffness);
+  bool IntersectionFree(const Eigen::MatrixXd& positions) const override;
+  double MaxStep(const Eigen::MatrixXd& from,
+                 const Eigen::MatrixXd& to) const override;
+  bool CollisionFree(const Eigen::MatrixXd& from,
+                     const Eigen::MatrixXd& to) const override;
   Eigen::VectorXd Evaluate(const Eigen::MatrixXd& positions,
                            std::vector<ContactEntry>* hessian,
                            double* energy = nullptr) const override;
 
  private:
+  Eigen::MatrixXd Vertices(const Eigen::MatrixXd& positions) const;
   Eigen::MatrixXd rest_;
   ipc::CollisionMesh mesh_;
   double dhat_, stiffness_;

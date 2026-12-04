@@ -409,6 +409,9 @@ class SyncedNewtonSolver : public SolverBase {
 
  private:
   friend struct SyncedNewtonAssemblyTestAccess;
+  Eigen::MatrixXd T10Positions() const;
+  bool T10MaterialMotionValid() const;
+  void CheckT10PhysicalStep(const Eigen::MatrixXd& start) const;
   double RequireDescentSlope(const double* direction) const;
   // Snapshot of the most recent T10 line-search state evaluation, before the
   // step velocity or AL multipliers are promoted.
