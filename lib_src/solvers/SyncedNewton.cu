@@ -1414,6 +1414,10 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
   auto run_newton_iterations = [&](auto *typed_data) {
     cudss_solve_update_pos_prev<<<numBlocks_update_pos_prev, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
+    // Start Newton from x = x_prev + h * v_guess so the first residual is
+    // evaluated at positions consistent with v_guess.
+    cudss_solve_update_pos<<<numBlocks_update_pos, threadsPerBlock>>>(
+        d_newton_solver_, typed_data);
 
     for (int outer_iter = 0; outer_iter < h_max_outer_; ++outer_iter) {
       std::cout << "Outer iter " << outer_iter << std::endl;
