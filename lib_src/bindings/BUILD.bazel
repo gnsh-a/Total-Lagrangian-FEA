@@ -1,0 +1,13 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+
+cc_binary(
+    name = "libnedo.so",
+    srcs = ["NeDOBindings.cc"],
+    linkshared = True,
+    linkstatic = True,
+    linkopts = ["-L/usr/local/cuda/lib64", "-lcudart"],
+    deps = [
+        "//lib_src/solvers:solvers_syncednedo",
+        "@eigen//:eigen",
+    ],
+)

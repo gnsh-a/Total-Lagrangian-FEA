@@ -19,6 +19,7 @@
 
 #include <Eigen/Dense>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -82,6 +83,8 @@ struct Options {
   int res               = 8;  // 0/2/4/8/16/32
   bool write_csv        = false;
   std::string csv_path;
+  std::string fields_path;
+  double newton_tol = 0.0;
 };
 
 void PrintUsage(const char* argv0) {
@@ -98,7 +101,9 @@ void PrintUsage(const char* argv0) {
       << "  --omega=W          VBD relaxation factor (default: 1.8)\n"
       << "  --svk_mat          use the original SVK beam material (default)\n"
       << "  --mr_mat           use the derived Mooney-Rivlin beam material\n"
-      << "  --csv[=PATH]       write target-node x history CSV\n";
+      << "  --csv[=PATH]       write target-node x history CSV\n"
+      << "  --fields=PATH      write nodal positions, residuals and solve times\n"
+      << "  --newton-tol=T     reference solve with inner rtol T and outer tol T/1000\n";
 }
 
 bool StartsWith(const std::string& s, const std::string& prefix) {
@@ -223,6 +228,21 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
       }
       continue;
     }
+    if (StartsWith(arg, "--fields=")) {
+      opt.fields_path = arg.substr(std::string("--fields=").size());
+      if (opt.fields_path.empty())
+        return false;
+      continue;
+    }
+    if (StartsWith(arg, "--newton-tol=")) {
+      if (!ParseDouble(arg.substr(std::string("--newton-tol=").size()),
+                       opt.newton_tol) ||
+          !std::isfinite(opt.newton_tol) || opt.newton_tol <= 0.0) {
+        std::cerr << "Invalid --newton-tol\n";
+        return false;
+      }
+      continue;
+    }
     if (arg == "--svk_mat") {
       opt.material = MaterialKind::kSvk;
       continue;
@@ -241,6 +261,14 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
       continue;
     }
     std::cerr << "Unknown argument: " << arg << "\n";
+    return false;
+  }
+  if (opt.newton_tol > 0.0 && opt.solver != SolverKind::kNewton) {
+    std::cerr << "--newton-tol requires --solver=newton\n";
+    return false;
+  }
+  if (!opt.fields_path.empty() && opt.fields_path == opt.csv_path) {
+    std::cerr << "Use separate files for --fields and --csv\n";
     return false;
   }
   return true;
@@ -416,9 +444,57 @@ int main(int argc, char** argv) {
     std::cout << "Writing CSV: " << out_path << std::endl;
   }
 
-  auto record_step = [&](int step) {
+  // Optional diagnostics. Reconstruct backward-Euler velocities on the host
+  // so all three solvers are evaluated against the same previous step.
+  std::ofstream fields;
+  std::vector<int> offsets, columns;
+  std::vector<double> mass;
+  Eigen::MatrixXd prev_pos, prev_vel;
+  if (!opt.fields_path.empty()) {
+    fields.exceptions(std::ios::badbit | std::ios::failbit);
+    fields.open(opt.fields_path);
+    fields << std::setprecision(17)
+           << "step,node,x,y,z,vx,vy,vz,rx,ry,rz,solve_ms\n";
+    data.RetrieveMassCSRToCPU(offsets, columns, mass);
+    prev_pos = nodes;
+    prev_vel = Eigen::MatrixXd::Zero(n_nodes, 3);
+  }
+
+  auto run_step = [&](SolverBase& solver, int step) {
+    const auto start = std::chrono::steady_clock::now();
+    solver.Solve();
+    if (fields.is_open())
+      HANDLE_ERROR(cudaDeviceSynchronize());
+    const auto elapsed = std::chrono::steady_clock::now() - start;
     Eigen::VectorXd x12_current, y12_current, z12_current;
     data.RetrievePositionToCPU(x12_current, y12_current, z12_current);
+    if (fields.is_open()) {
+      const double ms =
+          std::chrono::duration<double, std::milli>(elapsed).count();
+      Eigen::MatrixXd pos(n_nodes, 3);
+      pos << x12_current, y12_current, z12_current;
+      const Eigen::MatrixXd vel = (pos - prev_pos) / opt.dt;
+      const Eigen::MatrixXd acc = (vel - prev_vel) / opt.dt;
+      // Use the solver's last assembled force. Only compare this diagnostic
+      // at converged iterates. The Python harness also reassembles from pos.
+      Eigen::VectorXd internal;
+      data.RetrieveInternalForceToCPU(internal);
+      for (int i = 0; i < n_nodes; ++i) {
+        Eigen::Vector3d r =
+            internal.segment<3>(3 * i) - h_f_ext.segment<3>(3 * i);
+        for (int k = offsets[i]; k < offsets[i + 1]; ++k)
+          r += mass[k] * acc.row(columns[k]).transpose();
+        fields << step << ',' << i;
+        for (int j = 0; j < 3; ++j)
+          fields << ',' << pos(i, j);
+        for (int j = 0; j < 3; ++j)
+          fields << ',' << vel(i, j);
+        fields << ',' << r.x() << ',' << r.y() << ',' << r.z() << ',' << ms
+               << '\n';
+      }
+      prev_pos = pos;
+      prev_vel = vel;
+    }
     if (plot_target_node < x12_current.size()) {
       const double x = x12_current(plot_target_node);
       std::cout << "Step " << step << ": node " << plot_target_node
@@ -437,14 +513,18 @@ int main(int argc, char** argv) {
       if (opt.res == 32) {
         params = {1e-3, 1e-3, 1e-3, 1e14, 5, 10, opt.dt, false};
       }
+      if (opt.newton_tol > 0.0) {
+        // Roundoff in h*rho*(x - x_fixed) is amplified by 1e11.
+        params = {2e-4,   opt.newton_tol, opt.newton_tol * 1e-3, 1e14, 12, 20,
+                  opt.dt, false};
+      }
       SyncedNewtonSolver solver(&data, data.get_n_constraint());
       solver.Setup();
       solver.SetParameters(&params);
       solver.AnalyzeHessianSparsity();
       solver.SetFixedSparsityPattern(true);
       for (int step = 0; step < opt.steps; ++step) {
-        solver.Solve();
-        record_step(step);
+        run_step(solver, step);
       }
       break;
     }
@@ -459,8 +539,7 @@ int main(int argc, char** argv) {
       solver.InitializeMassDiagBlocks();
       solver.InitializeFixedMap();
       for (int step = 0; step < opt.steps; ++step) {
-        solver.Solve();
-        record_step(step);
+        run_step(solver, step);
       }
       break;
     }
@@ -497,8 +576,7 @@ int main(int argc, char** argv) {
       solver.Setup();
       solver.SetParameters(&params);
       for (int step = 0; step < opt.steps; ++step) {
-        solver.Solve();
-        record_step(step);
+        run_step(solver, step);
       }
       break;
     }
