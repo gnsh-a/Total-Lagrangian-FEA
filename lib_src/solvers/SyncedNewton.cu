@@ -1281,6 +1281,14 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
   // the numeric values. Since this solver builds a fixed CSR pattern once and
   // reuses it, analysis only needs to run once.
   if (!analysis_done_) {
+    if (general_lu) {
+      // cuDSS >= 1.0 enables matching for general matrices by default. Matching
+      // uses the values in the analysis phase, which runs here on an all-zero
+      // matrix, so turn it off.
+      cudssMatchingAlg_t matching = CUDSS_MATCHING_ALG_NONE;
+      CUDSS_OK(cudssConfigSet(cudss_config_, CUDSS_CONFIG_MATCHING_ALG,
+                              &matching, sizeof(matching)));
+    }
     const auto t0 = std::chrono::steady_clock::now();
     std::cout << "CuDSS analysis..." << std::endl;
     CUDSS_OK(cudssExecute(cudss_handle_, CUDSS_PHASE_ANALYSIS, cudss_config_,
