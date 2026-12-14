@@ -1054,6 +1054,88 @@ __device__ __forceinline__ void compute_hessian_assemble_csr<GPU_ANCF3443_Data>(
     }
   }
 
+  // Optional Kelvin-Voigt position tangent h * df_v/dx at fixed Fdot.
+  // f_v,a = F S_v h_a dV, S_v = 2 eta Edot + lambda_d tr(Edot) I,
+  // Edot = (Fdot^T F + F^T Fdot) / 2. Perturbing e_b gives the block
+  //   K_ab = [(h_a . S_v h_b) I + eta (h_a . h_b) F Fdot^T
+  //           + eta (F h_b)(Fdot h_a)^T + lambda_d (F h_a)(Fdot h_b)^T] dV
+  // (row = force component, column = position component of node b).
+  // Mode 1 adds h K_ab (non-symmetric); mode 2 adds h (K_ab + K_ba^T) / 2.
+  const int visc_tangent_mode = d_data->visc_tangent_mode();
+  if (visc_tangent_mode != 0) {
+    double Fd[3][3];
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++)
+        Fd[i][j] = d_data->Fdot(elem_idx, qp_idx)(i, j);
+
+    double Sv[3][3];
+    double trEdot = 0.0;
+    for (int i = 0; i < 3; i++) {
+      for (int j = 0; j < 3; j++) {
+        double edot = 0.0;
+        for (int k = 0; k < 3; k++)
+          edot += 0.5 * (Fd[k][i] * F[k][j] + F[k][i] * Fd[k][j]);
+        Sv[i][j] = 2.0 * eta_d_3443 * edot;
+      }
+    }
+    for (int k = 0; k < 3; k++) {
+      double edot_kk = 0.0;
+      for (int m = 0; m < 3; m++)
+        edot_kk += Fd[m][k] * F[m][k];
+      trEdot += edot_kk;
+    }
+    for (int i = 0; i < 3; i++)
+      Sv[i][i] += lambda_d_3443 * trEdot;
+
+    double FFdT[3][3];
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++) {
+        FFdT[i][j] = 0.0;
+        for (int k = 0; k < 3; k++)
+          FFdT[i][j] += F[i][k] * Fd[j][k];
+      }
+
+    double Fdh[Quadrature::N_SHAPE_3443][3];
+    double Svh[Quadrature::N_SHAPE_3443][3];
+    for (int a = 0; a < Nloc3443; a++)
+      for (int i = 0; i < 3; i++) {
+        Fdh[a][i] = 0.0;
+        Svh[a][i] = 0.0;
+        for (int k = 0; k < 3; k++) {
+          Fdh[a][i] += Fd[i][k] * grad_s[a][k];
+          Svh[a][i] += Sv[i][k] * grad_s[a][k];
+        }
+      }
+
+    const double hdV = h * dV;
+    for (int a = 0; a < Nloc3443; a++) {
+      for (int b = 0; b < Nloc3443; b++) {
+        const double hab = grad_s[a][0] * grad_s[b][0] +
+                           grad_s[a][1] * grad_s[b][1] +
+                           grad_s[a][2] * grad_s[b][2];
+        const double geo = grad_s[a][0] * Svh[b][0] +
+                           grad_s[a][1] * Svh[b][1] +
+                           grad_s[a][2] * Svh[b][2];
+        for (int d = 0; d < 3; d++) {
+          for (int e = 0; e < 3; e++) {
+            double kab = eta_d_3443 * hab * FFdT[d][e] +
+                         eta_d_3443 * Fh[b][d] * Fdh[a][e] +
+                         lambda_d_3443 * Fh[a][d] * Fdh[b][e];
+            if (visc_tangent_mode == 2) {
+              const double kba_t = eta_d_3443 * hab * FFdT[e][d] +
+                                   eta_d_3443 * Fh[a][e] * Fdh[b][d] +
+                                   lambda_d_3443 * Fh[b][e] * Fdh[a][d];
+              kab = 0.5 * (kab + kba_t);
+            }
+            if (d == e)
+              kab += geo;
+            C_elem_3443[3 * a + d][3 * b + e] += hdV * kab;
+          }
+        }
+      }
+    }
+  }
+
   // Scatter viscous C_elem_3443 to CSR (no h scaling)
   for (int local_row = 0; local_row < Nloc3443; local_row++) {
     int node_local  = local_row / 4;

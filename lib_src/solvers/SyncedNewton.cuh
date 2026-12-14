@@ -389,6 +389,11 @@ class SyncedNewtonSolver : public SolverBase {
     fixed_sparsity_pattern_ = fixed;
   }
 
+  // Debug: finite-difference check of the Newton matrix (ANCF3443 only).
+  void SetFDCheck(bool on) {
+    fd_check_ = on;
+  }
+
   double compute_l2_norm_cublas(double *d_vec, int n_dofs);
   void AnalyzeHessianSparsity();
 
@@ -441,4 +446,5 @@ class SyncedNewtonSolver : public SolverBase {
   bool analysis_done_;  // Internal state: tracks if analysis has been performed
   bool factorization_done_;  // Internal state: tracks if factorization has been
                              // performed (needed for refactorization)
+  bool fd_check_ = false;
 };

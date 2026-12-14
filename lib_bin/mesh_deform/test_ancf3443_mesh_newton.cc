@@ -71,6 +71,10 @@ struct Options {
   double eta_damp        = kEtaDamp;
   double lambda_damp     = kLambdaDamp;
   int stats_every        = 50;  // print contact stats every N steps
+  // Kelvin-Voigt position tangent in the Newton matrix: 0 = left out,
+  // 1 = exact (non-symmetric, LU), 2 = symmetric part (Cholesky).
+  int visc_tangent = 0;
+  std::string fd_check_steps;  // debug: steps for the Newton-matrix FD check
 
   // Legacy flags kept for compatibility (ignored for ground-contact mode).
   bool load_per_node = true;
@@ -204,6 +208,12 @@ int main(int argc, char** argv) {
   cli.AddDouble("eta_damp", opt.eta_damp, "Kelvin-Voigt damping eta (Pa*s)");
   cli.AddDouble("lambda_damp", opt.lambda_damp,
                 "Kelvin-Voigt damping lambda (Pa*s)");
+  cli.AddInt("visc_tangent", opt.visc_tangent,
+             "Kelvin-Voigt position tangent: 0 = off, 1 = exact (LU), "
+             "2 = symmetric part (Cholesky)");
+  cli.AddString("fd_check_steps", opt.fd_check_steps,
+                "debug: comma-separated steps for a finite-difference check "
+                "of the Newton matrix");
 
   // Legacy options (kept for backwards compatibility; ignored).
   cli.AddBool("load_per_node", opt.load_per_node,
@@ -235,6 +245,8 @@ int main(int argc, char** argv) {
   opt.thickness_scale    = cli.GetDouble("thickness_scale");
   opt.eta_damp           = cli.GetDouble("eta_damp");
   opt.lambda_damp        = cli.GetDouble("lambda_damp");
+  opt.visc_tangent       = cli.GetInt("visc_tangent");
+  opt.fd_check_steps     = cli.GetString("fd_check_steps");
 
   opt.load_per_node = cli.GetBool("load_per_node");
   opt.load_fx       = cli.GetDouble("load_fx");
@@ -255,6 +267,20 @@ int main(int argc, char** argv) {
   if (!(opt.dt > 0.0)) {
     std::cerr << "Invalid --dt (must be > 0): " << opt.dt << "\n";
     return 2;
+  }
+  if (opt.visc_tangent < 0 || opt.visc_tangent > 2) {
+    std::cerr << "Invalid --visc_tangent (must be 0, 1 or 2)\n";
+    return 2;
+  }
+  std::vector<int> fd_steps;
+  {
+    std::stringstream ss(opt.fd_check_steps);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+      if (!tok.empty()) {
+        fd_steps.push_back(std::stoi(tok));
+      }
+    }
   }
   if (!(opt.ramp_time > 0.0) || !(opt.thickness_scale > 0.0) ||
       !(opt.press_time > 0.0)) {
@@ -285,7 +311,8 @@ int main(int argc, char** argv) {
             << " ramp_time=" << opt.ramp_time
             << " thickness_scale=" << opt.thickness_scale
             << " eta_damp=" << opt.eta_damp
-            << " lambda_damp=" << opt.lambda_damp << std::endl;
+            << " lambda_damp=" << opt.lambda_damp
+            << " visc_tangent=" << opt.visc_tangent << std::endl;
 
   Eigen::VectorXd element_H_scaled = mesh.element_H;
   if (element_H_scaled.size() > 0) {
@@ -306,6 +333,7 @@ int main(int argc, char** argv) {
 
   data.SetDensity(kRho0);
   data.SetDamping(opt.eta_damp, opt.lambda_damp);
+  data.SetViscTangentMode(opt.visc_tangent);
   data.SetSVK(kE, kNu);
 
   const int n_coef = 4 * mesh.n_nodes;
@@ -438,6 +466,9 @@ int main(int argc, char** argv) {
       data.UpdateLinearConstraintRHS(rhs);
     }
 
+    const bool fd_check =
+        std::find(fd_steps.begin(), fd_steps.end(), step) != fd_steps.end();
+    solver.SetFDCheck(fd_check);
     solver.Solve();
     const int out_step = step + 1;
     if (want_vtu(out_step)) {

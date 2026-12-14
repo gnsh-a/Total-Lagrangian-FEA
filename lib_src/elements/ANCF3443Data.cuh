@@ -745,6 +745,22 @@ struct GPU_ANCF3443_Data : public ElementBase {
   }
 
   /**
+   * Kelvin-Voigt position tangent h * df_v/dx in the Newton matrix:
+   * 0 = left out (default), 1 = exact (non-symmetric), 2 = symmetric part.
+   */
+  void SetViscTangentMode(int mode) {
+    visc_tangent_mode_ = mode;
+    if (d_data) {
+      HANDLE_ERROR(cudaMemcpy(&d_data->visc_tangent_mode_, &mode, sizeof(int),
+                              cudaMemcpyHostToDevice));
+    }
+  }
+
+  __host__ __device__ int visc_tangent_mode() const {
+    return visc_tangent_mode_;
+  }
+
+  /**
    * Select Saint Venant-Kirchhoff (SVK) material model using current E/nu.
    */
   void SetSVK() {
@@ -1206,6 +1222,7 @@ struct GPU_ANCF3443_Data : public ElementBase {
 
   // per-element damping parameters
   double *d_eta_damp, *d_lambda_damp;
+  int visc_tangent_mode_ = 0;
 
   double *d_H, *d_W, *d_L;
 

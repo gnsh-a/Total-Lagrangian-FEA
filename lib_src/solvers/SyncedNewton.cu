@@ -22,6 +22,7 @@
 #include <chrono>
 #include <iomanip>
 #include <limits>
+#include <random>
 #include <vector>
 #include <type_traits>
 
@@ -1252,13 +1253,23 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
   }
 
   cudssMatrix_t dssA, dssB, dssX;
+  // ANCF3443 visc_tangent_mode: 1 = exact (non-symmetric, LU on the full
+  // matrix), 2 = symmetric part (Cholesky); 0 = unchanged.
+  const int visc_tangent_mode =
+      (type_ == TYPE_3443)
+          ? static_cast<GPU_ANCF3443_Data *>(h_data_)->visc_tangent_mode()
+          : 0;
+  const bool general_lu = (visc_tangent_mode == 1);
   const cudssMatrixType_t matrix_type =
-      use_symmetric_constraint_hessian_ ? CUDSS_MTYPE_SYMMETRIC
-                                        : CUDSS_MTYPE_SPD;
+      general_lu ? CUDSS_MTYPE_GENERAL
+                 : (use_symmetric_constraint_hessian_ ? CUDSS_MTYPE_SYMMETRIC
+                                                      : CUDSS_MTYPE_SPD);
+  const cudssMatrixViewType_t matrix_view =
+      general_lu ? CUDSS_MVIEW_FULL : CUDSS_MVIEW_UPPER;
   CUDSS_OK(cudssMatrixCreateCsr(
       &dssA, n_dofs, n_dofs, h_nnz_, d_csr_row_offsets_, nullptr,
       d_csr_col_indices_, d_csr_values_, CUDSS_R_32I, CUDSS_R_32I, CUDSS_R_64F,
-      matrix_type, CUDSS_MVIEW_UPPER, CUDSS_BASE_ZERO));
+      matrix_type, matrix_view, CUDSS_BASE_ZERO));
   CUDSS_OK(cudssMatrixCreateDn(&dssB, n_dofs, 1, n_dofs, d_r_, CUDSS_R_64F,
                                CUDSS_LAYOUT_COL_MAJOR));
   CUDSS_OK(cudssMatrixCreateDn(&dssX, n_dofs, 1, n_dofs, d_delta_v_, CUDSS_R_64F,
@@ -1411,6 +1422,126 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
     return true;
   };
 
+  // Debug (SetFDCheck): directional finite-difference check of the Newton
+  // matrix for ANCF3443 visc_tangent_mode 0, 1 and 2 at the current state.
+  // Compares H d with (g(v + eps d) - g(v - eps d)) / (2 eps); contact force,
+  // lambda and x_prev stay fixed. "full" keeps the constraint term on both
+  // sides, "mech" removes it from both (it is exactly linear in v).
+  auto fd_check = [&](auto *typed_data, int newton_iter) {
+    auto *h3443        = static_cast<GPU_ANCF3443_Data *>(h_data_);
+    const int mode_run = h3443->visc_tangent_mode();
+    std::vector<int> rows(n_dofs + 1), cols(h_nnz_);
+    std::vector<double> vals(h_nnz_);
+    HANDLE_ERROR(cudaMemcpy(rows.data(), d_csr_row_offsets_,
+                            (n_dofs + 1) * sizeof(int),
+                            cudaMemcpyDeviceToHost));
+    HANDLE_ERROR(cudaMemcpy(cols.data(), d_csr_col_indices_,
+                            h_nnz_ * sizeof(int), cudaMemcpyDeviceToHost));
+
+    std::mt19937_64 rng(1234 + newton_iter);
+    std::uniform_real_distribution<double> unif(-1.0, 1.0);
+    std::vector<double> d(n_dofs);
+    for (double &x : d)
+      x = unif(rng);
+
+    auto spmv_host = [&](std::vector<double> &y) {
+      HANDLE_ERROR(cudaMemcpy(vals.data(), d_csr_values_,
+                              h_nnz_ * sizeof(double),
+                              cudaMemcpyDeviceToHost));
+      y.assign(n_dofs, 0.0);
+      for (int r = 0; r < n_dofs; ++r) {
+        double s = 0.0;
+        for (int k = rows[r]; k < rows[r + 1]; ++k)
+          s += vals[k] * d[cols[k]];
+        y[r] = s;
+      }
+    };
+
+    // H d for modes 0, 1, 2 and the constraint part alone (index 3).
+    std::vector<double> Hd[4];
+    for (int m = 0; m < 4; ++m) {
+      HANDLE_ERROR(cudaMemset(d_csr_values_, 0, h_nnz_ * sizeof(double)));
+      if (m < 3) {
+        h3443->SetViscTangentMode(m);
+        assemble_sparse_hessian_mass<<<numBlocks_sparse_mass,
+                                       threadsPerBlock>>>(
+            typed_data, d_newton_solver_, d_csr_row_offsets_,
+            d_csr_col_indices_, d_csr_values_);
+        assemble_sparse_hessian_tangent<<<numBlocks_sparse_tangent,
+                                          threadsPerBlock>>>(
+            typed_data, d_newton_solver_, d_csr_row_offsets_,
+            d_csr_col_indices_, d_csr_values_);
+      }
+      if (n_constraints_ > 0) {
+        assemble_sparse_hessian_constraints<<<numBlocks_sparse_constraint,
+                                              threadsPerBlock>>>(
+            typed_data, d_newton_solver_, d_csr_row_offsets_,
+            d_csr_col_indices_, d_csr_values_);
+      }
+      HANDLE_ERROR(cudaDeviceSynchronize());
+      spmv_host(Hd[m]);
+    }
+    h3443->SetViscTangentMode(mode_run);
+
+    std::vector<double> v0(n_dofs), vp(n_dofs), gp(n_dofs), gm(n_dofs);
+    HANDLE_ERROR(cudaMemcpy(v0.data(), d_v_guess_, n_dofs * sizeof(double),
+                            cudaMemcpyDeviceToHost));
+    auto eval_g_at = [&](double s, std::vector<double> &g_out) {
+      for (int i = 0; i < n_dofs; ++i)
+        vp[i] = v0[i] + s * d[i];
+      HANDLE_ERROR(cudaMemcpy(d_v_guess_, vp.data(), n_dofs * sizeof(double),
+                              cudaMemcpyHostToDevice));
+      cudss_solve_update_pos<<<numBlocks_update_pos, threadsPerBlock>>>(
+          d_newton_solver_, typed_data);
+      evaluate_state(typed_data);
+      HANDLE_ERROR(cudaMemcpy(g_out.data(), d_g_, n_dofs * sizeof(double),
+                              cudaMemcpyDeviceToHost));
+    };
+    auto diff_norm = [&](const std::vector<double> &a,
+                         const std::vector<double> &b) {
+      double s = 0.0;
+      for (int i = 0; i < n_dofs; ++i)
+        s += (a[i] - b[i]) * (a[i] - b[i]);
+      return std::sqrt(s);
+    };
+    const std::vector<double> zero(n_dofs, 0.0);
+    const double term = diff_norm(Hd[1], Hd[0]);
+    const double term_sym = diff_norm(Hd[2], Hd[0]);
+
+    for (double eps : {1e-3, 1e-5}) {
+      eval_g_at(+eps, gp);
+      eval_g_at(-eps, gm);
+      std::vector<double> fd(n_dofs), fd_mech(n_dofs);
+      for (int i = 0; i < n_dofs; ++i) {
+        fd[i]      = (gp[i] - gm[i]) / (2.0 * eps);
+        fd_mech[i] = fd[i] - Hd[3][i];
+      }
+      const double n_fd      = diff_norm(fd, zero);
+      const double n_fd_mech = diff_norm(fd_mech, zero);
+      std::cout << std::scientific << std::setprecision(3)
+                << "[fdcheck] iter=" << newton_iter << " eps=" << eps
+                << " |FD|=" << n_fd << " |FD_mech|=" << n_fd_mech
+                << " |dH_vx d|=" << term << " |dH_vx_sym d|=" << term_sym;
+      for (int m = 0; m < 3; ++m) {
+        std::vector<double> hd_mech(n_dofs);
+        for (int i = 0; i < n_dofs; ++i)
+          hd_mech[i] = Hd[m][i] - Hd[3][i];
+        const double err      = diff_norm(Hd[m], fd);
+        const double err_mech = diff_norm(hd_mech, fd_mech);
+        std::cout << " | m" << m << " full=" << err / n_fd
+                  << " mech=" << err_mech / n_fd_mech
+                  << " err/|dH_vx d|=" << err_mech / term;
+      }
+      std::cout << std::endl;
+    }
+
+    HANDLE_ERROR(cudaMemcpy(d_v_guess_, v0.data(), n_dofs * sizeof(double),
+                            cudaMemcpyHostToDevice));
+    cudss_solve_update_pos<<<numBlocks_update_pos, threadsPerBlock>>>(
+        d_newton_solver_, typed_data);
+    evaluate_state(typed_data);
+  };
+
   auto run_newton_iterations = [&](auto *typed_data) {
     cudss_solve_update_pos_prev<<<numBlocks_update_pos_prev, threadsPerBlock>>>(
         typed_data, d_newton_solver_);
@@ -1442,6 +1573,10 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
                                        norm_g <= h_inner_rtol_ * norm_g0)) {
           inner_converged = true;
           break;
+        }
+
+        if (fd_check_ && type_ == TYPE_3443) {
+          fd_check(typed_data, newton_iter);
         }
 
         cudss_solve_initialize_prehess<<<numBlocks_initialize_prehess,
@@ -1485,6 +1620,20 @@ void SyncedNewtonSolver::OneStepNewtonCuDSS() {
         CUDSS_OK(cudssExecute(cudss_handle_, factor_phase, cudss_config_,
                               cudss_data_, dssA, dssX, dssB));
         factorization_done_ = true;
+
+        if (visc_tangent_mode != 0) {
+          int info      = 0;
+          size_t nbytes = 0;
+          CUDSS_OK(cudssDataGet(cudss_handle_, cudss_data_, CUDSS_DATA_INFO,
+                                &info, sizeof(info), &nbytes));
+          if (info != 0) {
+            std::cout << "    cuDSS factorization info = " << info
+                      << std::endl;
+            int reset = 0;
+            CUDSS_OK(cudssDataSet(cudss_handle_, cudss_data_, CUDSS_DATA_INFO,
+                                  &reset, sizeof(reset)));
+          }
+        }
 
         HANDLE_ERROR(cudaMemset(d_delta_v_, 0, n_dofs * sizeof(double)));
         CUDSS_OK(cudssExecute(cudss_handle_, CUDSS_PHASE_SOLVE, cudss_config_,
