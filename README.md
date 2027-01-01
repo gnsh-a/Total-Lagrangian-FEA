@@ -12,7 +12,7 @@ This code accompanies the following publications:
 ## Capabilities
 
 **Element types**
-- `FEAT10` — 10-node quadratic tetrahedra (T10), 5-point Keast quadrature
+- `FEAT10` — 10-node quadratic tetrahedra (T10), 5-point Keast quadrature (14-point for mass)
 - `ANCF3243` — ANCF beam elements, 3×2×2 Gauss–Legendre quadrature
 - `ANCF3443` — ANCF shell elements, 4×4×3 Gauss–Legendre quadrature
 
