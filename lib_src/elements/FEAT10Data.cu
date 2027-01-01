@@ -25,6 +25,7 @@
  *==============================================================
  *==============================================================*/
 
+#include "../../lib_utils/t10_quadrature.h"
 #include "FEAT10Data.cuh"
 #include "FEAT10DataFunc.cuh"
 
@@ -204,8 +205,8 @@ __global__ void dn_du_pre_kernel(GPU_FEAT10_Data *d_data) {
   }
 }
 
-__global__ void mass_matrix_qp_kernel(GPU_FEAT10_Data *d_data) {
-  int n_qp_per_elem = Quadrature::N_QP_T10_5;  // 5 quadrature points
+__global__ void mass_matrix_qp_kernel(GPU_FEAT10_Data *d_data,
+                                      int *d_n_folded) {
   int thread_global = blockIdx.x * blockDim.x + threadIdx.x;
 
   // Decode: which element and which (i, j) node pair?
@@ -223,49 +224,39 @@ __global__ void mass_matrix_qp_kernel(GPU_FEAT10_Data *d_data) {
   int i_global = d_data->element_connectivity()(elem, i_local);
   int j_global = d_data->element_connectivity()(elem, j_local);
 
+  // Initial node positions: the mass must not depend on later motion
+  double X_elem[10][3];
+  for (int node = 0; node < 10; node++) {
+    int global_node_idx = d_data->element_connectivity()(elem, node);
+    for (int d = 0; d < 3; d++) {
+      X_elem[node][d] = d_data->reference_position(global_node_idx, d);
+    }
+  }
+
   // Get material density
   double rho = d_data->rho0(elem);
 
-  // Accumulator for this (i, j) pair across all QPs
+  // Accumulator for this (i, j) pair across all mass quadrature points
   double mass_contribution = 0.0;
+  bool folded              = false;
 
-  // Loop over all quadrature points
-  for (int qp = 0; qp < n_qp_per_elem; qp++) {
-    // Get quadrature point coordinates
-    double xi   = d_data->tet5pt_x(qp);
-    double eta  = d_data->tet5pt_y(qp);
-    double zeta = d_data->tet5pt_z(qp);
-    double wq   = d_data->tet5pt_weights(qp);
-    // printf("xi: %f, eta: %f, zeta: %f, wq: %f\n", xi, eta, zeta, wq);
+  for (int qp = 0; qp < t10::kMassPoints; qp++) {
+    double xi, eta, zeta, wq;
+    t10::MassPoint(qp, xi, eta, zeta, wq);
 
-    // Compute barycentric coordinates
-    double L1   = 1.0 - xi - eta - zeta;
-    double L2   = xi;
-    double L3   = eta;
-    double L4   = zeta;
-    double L[4] = {L1, L2, L3, L4};
+    double N[10], dN_dxi[10][3];
+    t10::Shape(xi, eta, zeta, N, dN_dxi);
 
-    // Compute shape functions
-    double N[10];
-
-    // Corner nodes (0-3)
-    for (int k = 0; k < 4; k++) {
-      N[k] = L[k] * (2.0 * L[k] - 1.0);
-    }
-
-    // Edge nodes (4-9)
-    int edges[6][2] = {{0, 1}, {1, 2}, {0, 2}, {0, 3}, {1, 3}, {2, 3}};
-    for (int k = 0; k < 6; k++) {
-      int ii   = edges[k][0];
-      int jj   = edges[k][1];
-      N[k + 4] = 4.0 * L[ii] * L[jj];
-    }
-
-    // Get determinant (pre-computed)
-    double detJ = d_data->detJ_ref(elem, qp);
+    double detJ = t10::JacobianDet(X_elem, dN_dxi);
+    folded      = folded || detJ <= 0.0;
 
     // Accumulate: rho * N[i] * N[j] * detJ * wq
     mass_contribution += rho * N[i_local] * N[j_local] * detJ * wq;
+  }
+
+  // Count each folded element once
+  if (folded && item_local == 0) {
+    atomicAdd(d_n_folded, 1);
   }
 
   const int row_start = d_data->csr_offsets()[i_global];
@@ -379,8 +370,21 @@ void GPU_FEAT10_Data::CalcMassMatrix() {
   int threads_per_block = 128;
   int blocks = (total_threads + threads_per_block - 1) / threads_per_block;
 
-  mass_matrix_qp_kernel<<<blocks, threads_per_block>>>(d_data);
+  int *d_n_folded = nullptr;
+  HANDLE_ERROR(cudaMalloc(&d_n_folded, sizeof(int)));
+  HANDLE_ERROR(cudaMemset(d_n_folded, 0, sizeof(int)));
+
+  mass_matrix_qp_kernel<<<blocks, threads_per_block>>>(d_data, d_n_folded);
   HANDLE_ERROR(cudaDeviceSynchronize());
+
+  int n_folded = 0;
+  HANDLE_ERROR(
+      cudaMemcpy(&n_folded, d_n_folded, sizeof(int), cudaMemcpyDeviceToHost));
+  HANDLE_ERROR(cudaFree(d_n_folded));
+  if (n_folded > 0) {
+    std::cerr << "Warning: " << n_folded << " of " << n_elem
+              << " FEAT10 elements are folded (detJ <= 0)." << std::endl;
+  }
 }
 
 void GPU_FEAT10_Data::BuildMassCSRPattern() {

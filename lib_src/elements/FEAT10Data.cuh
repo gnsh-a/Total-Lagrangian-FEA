@@ -121,6 +121,11 @@ struct GPU_FEAT10_Data : public ElementBase {
         10, 3);
   }
 
+  // Initial node position, never updated after Setup().
+  __device__ double reference_position(int node, int axis) const {
+    return d_reference_positions[axis * n_coef + node];
+  }
+
   __device__ double &detJ_ref(int elem_idx, int qp_idx) {
     return d_detJ_ref[elem_idx * Quadrature::N_QP_T10_5 + qp_idx];
   }
@@ -680,6 +685,8 @@ struct GPU_FEAT10_Data : public ElementBase {
     HANDLE_ERROR(cudaMalloc(&d_h_x12_jac, n_coef * sizeof(double)));
     HANDLE_ERROR(cudaMalloc(&d_h_y12_jac, n_coef * sizeof(double)));
     HANDLE_ERROR(cudaMalloc(&d_h_z12_jac, n_coef * sizeof(double)));
+    HANDLE_ERROR(
+        cudaMalloc(&d_reference_positions, 3 * n_coef * sizeof(double)));
     HANDLE_ERROR(cudaMalloc(&d_element_connectivity,
                             n_elem * Quadrature::N_NODE_T10_10 * sizeof(int)));
 
@@ -751,6 +758,13 @@ struct GPU_FEAT10_Data : public ElementBase {
                             cudaMemcpyHostToDevice));
     HANDLE_ERROR(cudaMemcpy(d_h_z12_jac, h_z12.data(), n_coef * sizeof(double),
                             cudaMemcpyHostToDevice));
+
+    HANDLE_ERROR(cudaMemcpy(d_reference_positions, h_x12.data(),
+                            n_coef * sizeof(double), cudaMemcpyHostToDevice));
+    HANDLE_ERROR(cudaMemcpy(d_reference_positions + n_coef, h_y12.data(),
+                            n_coef * sizeof(double), cudaMemcpyHostToDevice));
+    HANDLE_ERROR(cudaMemcpy(d_reference_positions + 2 * n_coef, h_z12.data(),
+                            n_coef * sizeof(double), cudaMemcpyHostToDevice));
 
     HANDLE_ERROR(cudaMemcpy(d_element_connectivity, element_connectivity.data(),
                             n_elem * Quadrature::N_NODE_T10_10 * sizeof(int),
@@ -1246,6 +1260,7 @@ struct GPU_FEAT10_Data : public ElementBase {
     HANDLE_ERROR(cudaFree(d_h_x12_jac));
     HANDLE_ERROR(cudaFree(d_h_y12_jac));
     HANDLE_ERROR(cudaFree(d_h_z12_jac));
+    HANDLE_ERROR(cudaFree(d_reference_positions));
 
     HANDLE_ERROR(cudaFree(d_element_connectivity));
 
@@ -1364,6 +1379,7 @@ struct GPU_FEAT10_Data : public ElementBase {
   // Node positions (global, or per element)
   double *d_h_x12, *d_h_y12, *d_h_z12;  // (n_coef, 1)
   double *d_h_x12_jac, *d_h_y12_jac, *d_h_z12_jac;
+  double *d_reference_positions;  // (3 * n_coef): all x, all y, all z
 
   // Element connectivity
   int *d_element_connectivity;  // (n_elem, 10)
